@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+.DS_Store
+
+# Raw crawler cache can contain platform metadata and is reproducible.
+data/raw/
+
+# Local logs and temporary browser state
+*.log
+.playwright/
+
+# Temporary exports
+data/exports/_tmp/
+

@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="抖音视频评论数据分析可视化系统：情绪、主题、地域与互动的评论洞察看板。">
+  <title>DOU · PULSE | 抖音视频评论洞察台</title>
+  <link rel="stylesheet" href="/static/css/style.css">
+  <script src="/static/vendor/vue.global.prod.js"></script>
+  <script src="/static/vendor/echarts.min.js"></script>
+  <script src="/static/vendor/echarts-wordcloud.min.js"></script>
+</head>
+<body>
+<div id="app" v-cloak>
+  <div class="ambient ambient-a"></div>
+  <div class="ambient ambient-b"></div>
+  <div class="ambient ambient-c"></div>
+  <div class="loading-bar" :class="{ on: loading || commentsLoading || insightLoading }"></div>
+
+  <header class="topbar">
+    <a class="brand" href="#top" aria-label="返回顶部">
+      <span class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M3 12.4h3.2l1.6-5 3.4 9.2 2.1-6.1 1.3 1.9H21" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </span>
+      <span class="brand-copy">
+        <strong>DOU · PULSE</strong>
+        <em>抖音视频评论洞察台</em>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="页面导航">
+      <a href="#insight">AI 洞察</a>
+      <a href="#timeline">情绪时间轴</a>
+      <a href="#videos">视频矩阵</a>
+      <a href="#comments">评论样本</a>
+      <a class="nav-chip" href="https://github.com/Blueberry-QwQ/douyin-comment-insight" target="_blank" rel="noopener">
+        <i></i> GitHub 源码
+      </a>
+    </nav>
+  </header>
+
+  <main class="shell" id="top">
+    <section class="hero">
+      <div class="hero-grid">
+        <div class="hero-copy">
+          <div class="hero-kicker">COMMENT INTELLIGENCE · COURSE PROJECT</div>
+          <h1>把评论区，<br>读成一幅<span class="grad-text">情绪地图</span>。</h1>
+          <p>从抖音公开视频的评论样本中，提取情绪、话题、地域与互动信号，用一块可筛选、可下钻、带 AI 解读的看板，看见评论区真正发生了什么。</p>
+
+          <div class="hero-pills" aria-label="内容领域筛选">
+            <button class="pill" :class="{ active: !filters.category && !filters.video_id }" @click="resetView">全部视频</button>
+            <button
+              v-for="cat in categoryOptions"
+              :key="cat"
+              class="pill"
+              :class="{ active: filters.category === cat }"
+              @click="setCategory(cat)"
+            >{{ cat }}<span class="pill-count">{{ categoryCounts[cat] || 0 }}</span></button>
+          </div>
+
+          <div class="hero-meta" v-if="dashboard">
+            <span><b>{{ formatNumber(kpis.comments) }}</b> 条公开评论样本</span>
+            <span><b>{{ kpis.videos }}</b> 个视频</span>
+            <span>观察窗口：<b>{{ dateRangeLabel }}</b></span>
+            <span v-if="currentVideo">当前聚焦：<b>{{ currentVideo.title }}</b></span>
+          </div>
+          <div class="hero-note">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M12 10.7v5.2M12 7.4v.2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <span>采样说明：匿名访问时每个公开视频最多展示 10 条一级评论，且非全量。本看板采用多视频分层样本，结论仅代表“公开可见的近期评论”，不代表平台整体舆论，也不采集任何登录后内容。</span>
+          </div>
+        </div>
+
+        <div class="hero-art" aria-hidden="true">
+          <div class="radar">
+            <div class="radar-ring r1"></div>
+            <div class="radar-ring r2"></div>
+            <div class="radar-core">
+              <strong>{{ dashboard ? formatNumber(kpis.comments) : "—" }}</strong>
+              <span>条评论样本</span>
+              <em v-if="dashboard">{{ kpis.videos }} 个视频 · {{ kpis.regions }} 个地域</em>
+              <em v-else>正在读取样本</em>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <template v-if="dashboard">
+      <section class="kpi-grid" aria-label="核心指标">
+        <div class="kpi-card" style="--kpi-color: var(--teal); --kpi-tint: rgba(61,226,178,.18);">
+          <div class="kpi-top">
+            <span>视频样本</span>
+            <span class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="3.5" y="5" width="17" height="14" rx="3" stroke="currentColor" stroke-width="1.8"/><path d="M10 9.2l4.6 2.8-4.6 2.8V9.2z" fill="currentColor"/></svg></span>
+          </div>
+          <div class="kpi-value">{{ kpis.videos }}<small>个</small></div>
+          <div class="kpi-sub">当前筛选范围内的公开视频</div>
+        </div>
+        <div class="kpi-card" style="--kpi-color: var(--cyan); --kpi-tint: rgba(37,244,238,.16);">
+          <div class="kpi-top">
+            <span>评论样本</span>
+            <span class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6.5A2.5 2.5 0 016.5 4h11A2.5 2.5 0 0120 6.5v7a2.5 2.5 0 01-2.5 2.5H10l-5 4v-4.2A2.5 2.5 0 014 13.5v-7z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 9h8M8 12h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+          </div>
+          <div class="kpi-value">{{ formatNumber(kpis.comments) }}<small>条</small></div>
+          <div class="kpi-sub">匿名可见的公开一级评论</div>
+        </div>
+        <div class="kpi-card" style="--kpi-color: var(--amber); --kpi-tint: rgba(255,182,72,.17);">
+          <div class="kpi-top">
+            <span>有效文本</span>
+            <span class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M6 4.5h9l3 3V19a1 1 0 01-1 1H6a1 1 0 01-1-1V5.5a1 1 0 011-1z" stroke="currentColor" stroke-width="1.8"/><path d="M8 11h7M8 15h5M14 4.5v3.2h3.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+          </div>
+          <div class="kpi-value">{{ formatNumber(kpis.meaningful) }}<small>条</small></div>
+          <div class="kpi-sub">可分析文本率 <em>{{ kpis.meaningful_rate }}%</em></div>
+        </div>
+        <div class="kpi-card" style="--kpi-color: var(--pink); --kpi-tint: rgba(254,44,85,.16);">
+          <div class="kpi-top">
+            <span>正向情绪</span>
+            <span class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 19.2s-7.2-4.3-8.3-8.2C2.8 8.2 4.8 5.4 7.9 5.4c2 0 3.4 1 4.1 2.1.7-1.1 2.1-2.1 4.1-2.1 3.1 0 5.1 2.8 4.2 5.6-1.1 3.9-8.3 8.2-8.3 8.2z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg></span>
+          </div>
+          <div class="kpi-value">{{ kpis.positive_rate }}<small>%</small></div>
+          <div class="kpi-sub">中性 <em>{{ kpis.neutral_rate }}%</em> · 负向 <em>{{ kpis.negative_rate }}%</em></div>
+        </div>
+      </section>
+
+      <section class="content-grid" id="insight">
+        <article class="panel ai-panel span-7">
+          <div class="panel-head">
+            <div>
+              <div class="eyebrow"><span class="spark">✦</span> AI INSIGHT</div>
+              <h2>评论区解读</h2>
+              <p class="panel-desc">由后端统计驱动的大模型洞察，区分事实、解释与建议</p>
+            </div>
+            <div class="ai-actions">
+              <span class="source-chip" v-if="insights">{{ sourceLabel(insights.source) }}</span>
+              <button class="ghost-btn" @click="refreshInsight" :disabled="insightLoading">
+                <span v-if="insightLoading" class="mini-spinner"></span>
+                {{ insightLoading ? "正在解读" : "重新解读" }}
+              </button>
+            </div>
+          </div>
+
+          <div v-if="insightLoading && !insights" class="ai-skeleton">
+            <div class="skeleton-line sm"></div>
+            <div class="skeleton-line lg"></div>
+            <div class="skeleton-line md"></div>
+            <div class="skeleton-line md"></div>
+            <div class="skeleton-line sm"></div>
+          </div>
+          <template v-else-if="insights">
+            <div class="ai-scope">{{ insights.scope_label }} <span>· {{ insights.model }} · {{ formatDate(insights.generated_at) }}</span></div>
+            <h3 class="ai-headline">{{ insights.payload.headline }}</h3>
+            <p class="ai-summary">{{ insights.payload.summary }}</p>
+            <div class="ai-notes" v-if="insights.payload.sentiment_insight || insights.payload.topic_insight">
+              <div class="ai-note" v-if="insights.payload.sentiment_insight">
+                <b>情绪观察</b>
+                <p>{{ insights.payload.sentiment_insight }}</p>
+              </div>
+              <div class="ai-note" v-if="insights.payload.topic_insight">
+                <b>主题观察</b>
+                <p>{{ insights.payload.topic_insight }}</p>
+              </div>
+            </div>
+            <div class="ai-grid">
+              <div class="ai-block" v-if="insights.payload.key_findings && insights.payload.key_findings.length">
+                <h4>关键发现</h4>
+                <ul>
+                  <li v-for="(item, i) in insights.payload.key_findings.slice(0, 3)" :key="i">{{ item }}</li>
+                </ul>
+              </div>
+              <div class="ai-block recommend" v-if="insights.payload.recommendations && insights.payload.recommendations.length">
+                <h4>策略建议</h4>
+                <ul>
+                  <li v-for="(item, i) in insights.payload.recommendations.slice(0, 3)" :key="i">{{ item }}</li>
+                </ul>
+              </div>
+            </div>
+            <div class="ai-quotes" v-if="insights.payload.quotes && insights.payload.quotes.length">
+              <div class="ai-quote" v-for="q in insights.payload.quotes.slice(0, 2)" :key="q.cid">
+                <p>“{{ q.text }}”</p>
+                <span>{{ q.video_title }} <em v-if="q.reason">· {{ q.reason }}</em></span>
+              </div>
+            </div>
+            <div class="ai-notice" v-if="insights.payload.cautions && insights.payload.cautions.length">分析边界：{{ insights.payload.cautions[0] }}</div>
+            <div class="ai-notice" v-if="insights.notice">{{ insights.notice }}</div>
+          </template>
+          <div v-else class="empty-state">当前筛选范围暂无 AI 洞察缓存。配置模型接口后点击“重新解读”即可生成。</div>
+        </article>
+
+        <article class="panel mood-panel span-5">
+          <div class="panel-head">
+            <div>
+              <div class="eyebrow">SENTIMENT SPECTRUM</div>
+              <h2>情绪光谱</h2>
+              <p class="panel-desc">正向 / 中性 / 负向的三色分布</p>
+            </div>
+            <span class="panel-tag">SnowNLP + 表情规则</span>
+          </div>
+          <div class="mood-wrap">
+            <div ref="moodEl" class="chart"></div>
+            <div class="mood-center">
+              <strong>{{ kpis.positive_rate }}%</strong>
+              <span>正向情绪率</span>
+            </div>
+          </div>
+          <div class="mood-legend">
+            <div class="mood-legend-row" v-for="item in sentimentLegend" :key="item.key">
+              <i :style="{ background: item.color }"></i>
+              <span>{{ item.name }}</span>
+              <b>{{ formatNumber(item.value) }} 条</b>
+              <em>{{ item.rate }}%</em>
+            </div>
+          </div>
+          <div class="mood-foot">情绪分 = SnowNLP 概率与平台表情极性加权；纯表情评论按表情极性判断。</div>
+        </article>
+      </section>
+
+      <section class="content-grid" id="timeline">
+        <article class="panel span-8">
+          <div class="panel-head">
+            <div>
+              <div class="eyebrow">TEMPORAL PULSE</div>
+              <h2>评论时间脉搏</h2>
+              <p class="panel-desc">按评论发布时间聚合的三类情绪走势</p>
+            </div>
+            <span class="panel-tag hot">{{ dateRangeLabel }}</span>
+          </div>
+          <div ref="timelineEl" class="chart"></div>
+        </article>
+        <article class="panel span-4">
+          <div class="panel-head">
+            <div>
+              <div class="eyebrow">KEYWORD CONSTELLATION</div>
+              <h2>关键词星云</h2>
+              <p class="panel-desc">有效文本中的 TF-IDF 高权重词</p>
+            </div>
+            <span class="panel-tag">TF-IDF</span>
+          </div>
+          <div ref="wordEl" class="chart chart-word" v-show="!wordCloudFailed"></div>
+          <div v-if="wordCloudFailed" class="word-cloud-fallback">
+            <span v-for="(word, i) in dashboard.keywords.slice(0, 38)" :key="word.name" :style="{ fontSize: (12 + Math.max(0, 30 - i) * 0.55) + 'px', opacity: 0.55 + (i % 5) * 0.07 }">{{ word.name }}</span>
+          </div>
+        </article>
+      </section>
+
+      <section class="content-grid triple-grid">
+        <article class="panel span-4">
+          <div class="panel-head">
+            <div>
+              <div class="eyebrow">GEO SIGNAL</div>
+              <h2>地域声量</h2>
+              <p class="panel-desc">IP 属地公开标签的聚合展示</p>
+            </div>
+            <span class="panel-tag">仅聚合</span>
+          </div>
+          <div ref="regionEl" class="chart chart-sm"></div>
+          <div class="mini-stats">
+            <div class="mini-stat"><span>覆盖地域</span><b>{{ kpis.regions }} 个</b></div>
+            <div class="mini-stat" v-if="topRegion"><span>声量最高</span><b>{{ topRegion.region }} · {{ topRegion.count }}</b></div>
+          </div>
+        </article>
+        <article class="panel span-4">
+          <div class="panel-head">
+            <div>
+              <div class="eyebrow">TOPIC CLUSTERS</div>
+              <h2>文本主题簇</h2>
+              <p class="panel-desc">对较长的有效文本做 TF-IDF + KMeans</p>
+            </div>
+            <span class="panel-tag">KMeans</span>
+          </div>
+          <template v-if="clusterTopics.length">
+            <div ref="topicEl" class="chart chart-sm"></div>
+            <div class="mini-stats">
+              <div class="mini-stat"><span>进入聚类</span><b>{{ clusteredCount }} 条</b></div>
+              <div class="mini-stat"><span>表情/短评</span><b>{{ shortCommentCount }} 条</b></div>
+            </div>
+          </template>
+          <div v-else class="empty-state" style="margin-top: 58px;">当前筛选范围没有足够长的文本可供聚类。</div>
+        </article>
+        <article class="panel span-4">
+          <div class="panel-head">
+            <div>
+              <div class="eyebrow">CATEGORY TEMPERATURE</div>
+              <h2>领域情绪温度</h2>
+              <p class="panel-desc">全样本中不同内容领域的正向率对比</p>
+            </div>
+            <span class="panel-tag">全样本对比</span>
+          </div>
+          <div ref="categoryEl" class="chart chart-sm"></div>
+          <div class="mini-stats">
+            <div class="mini-stat"><span>内容领域</span><b>{{ allCategories.length }} 个</b></div>
+            <div class="mini-stat" v-if="topCategory"><span>正向率最高</span><b>{{ topCategory.category }} · {{ topCategory.positive_rate }}%</b></div>
+          </div>
+        </article>
+      </section>
+
+      <section class="panel video-section" id="videos">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow">VIDEO MATRIX</div>
+            <h2>视频矩阵</h2>
+            <p class="panel-desc">点选一张视频卡片，聚焦该视频的评论情绪与文本主题 · 当前显示 {{ galleryVideos.length }} 个</p>
+          </div>
+          <div class="video-section-actions">
+            <button class="link-btn" v-if="filters.category || filters.video_id" @click="resetView">清除筛选</button>
+          </div>
+        </div>
+        <div class="video-track">
+          <article
+            class="video-card"
+            v-for="video in galleryVideos"
+            :key="video.video_id"
+            :class="{ active: filters.video_id === video.video_id }"
+            @click="setVideo(video.video_id)"
+            tabindex="0"
+            @keyup.enter="setVideo(video.video_id)"
+          >
+            <div class="video-cover">
+              <img v-if="video.cover" :src="video.cover" :alt="video.title" loading="lazy" @error="onCoverError(video)">
+              <div v-else class="video-cover-fallback">{{ (video.category || "抖").slice(0, 1) }}</div>
+              <span class="cat-badge">{{ video.category }}</span>
+              <span class="video-count">{{ video.collected_count || video.sample_count }} 条样本</span>
+            </div>
+            <div class="video-info">
+              <div class="video-author">@{{ video.author }}</div>
+              <div class="video-title" :title="video.title">{{ video.title }}</div>
+              <div class="video-meter"><i :style="{ width: (video.positive_rate || 0) + '%' }"></i></div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="panel comments-panel" id="comments">
+        <div class="panel-head comments-head">
+          <div>
+            <div class="eyebrow">COMMENT STREAM</div>
+            <h2>评论样本</h2>
+            <p class="comments-sub">共 {{ formatNumber(commentsTotal) }} 条 · 支持关键词、情绪与排序筛选</p>
+          </div>
+          <div class="sentiment-tabs" aria-label="按情绪筛选评论">
+            <button class="sentiment-tab" :class="{ active: commentSentiment === '' }" @click="setCommentSentiment('')">全部</button>
+            <button class="sentiment-tab" :class="{ active: commentSentiment === 'positive' }" @click="setCommentSentiment('positive')">正向</button>
+            <button class="sentiment-tab" :class="{ active: commentSentiment === 'neutral' }" @click="setCommentSentiment('neutral')">中性</button>
+            <button class="sentiment-tab" :class="{ active: commentSentiment === 'negative' }" @click="setCommentSentiment('negative')">负向</button>
+          </div>
+        </div>
+
+        <div class="comments-toolbar">
+          <div class="search-box">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.3" stroke="currentColor" stroke-width="1.8"/><path d="M16 16l4.2 4.2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+            <input v-model="commentQuery" type="search" placeholder="搜索评论关键词…" @keyup.enter="applySearch">
+          </div>
+          <div class="toolbar-right">
+            <button class="search-btn" @click="applySearch">搜索</button>
+            <button class="link-btn" v-if="commentQuery" @click="clearSearch">清除搜索</button>
+            <select class="sort-select" v-model="commentSort" @change="applySort" aria-label="评论排序">
+              <option value="latest">最新评论</option>
+              <option value="likes">高赞优先</option>
+              <option value="oldest">最早评论</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="table-wrap" :style="{ opacity: commentsLoading ? 0.55 : 1 }">
+          <table class="comments-table" v-if="comments.length">
+            <thead>
+              <tr>
+                <th style="width: 41%;">评论内容</th>
+                <th style="width: 21%;">视频 / 领域</th>
+                <th style="width: 9%;">情绪</th>
+                <th style="width: 13%;">主题</th>
+                <th style="width: 7%;">点赞</th>
+                <th style="width: 9%;">发布时间</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="item in comments" :key="item.cid">
+                <td>
+                  <div class="comment-text" :title="item.text_raw">{{ item.text_raw || "（空评论文本）" }}</div>
+                  <div class="comment-meta">{{ item.ip_label || "未知属地" }} · {{ item.is_meaningful ? "有效文本" : "表情/短评" }}</div>
+                </td>
+                <td>
+                  <div class="video-cell">
+                    <b :title="item.video_title">{{ item.video_title }}</b>
+                    <span>{{ item.category }} · @{{ item.author }}</span>
+                  </div>
+                </td>
+                <td><span class="sentiment-badge" :class="item.sentiment">{{ sentimentLabel(item.sentiment) }}</span></td>
+                <td><div class="topic-cell" :title="item.topic_label">{{ item.topic_label || "表情/短评" }}</div></td>
+                <td class="num-cell">{{ formatNumber(item.like_count || 0) }}</td>
+                <td class="date-cell">{{ formatDateTime(item.created_at) }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-else class="table-empty">{{ commentsLoading ? "正在读取评论样本…" : "没有符合条件的评论，试试清除搜索或切换筛选。" }}</div>
+        </div>
+
+        <div class="pagination" v-if="commentsTotal > 0">
+          <div class="pagination-info">第 {{ commentsPage }} / {{ commentsPages }} 页 · 每页 {{ commentsPageSize }} 条</div>
+          <div class="pagination-btns">
+            <button class="page-btn" :disabled="commentsPage <= 1" @click="goPage(commentsPage - 1)">上一页</button>
+            <button class="page-btn" v-for="p in visiblePages" :key="p" :class="{ active: p === commentsPage }" @click="goPage(p)">{{ p }}</button>
+            <button class="page-btn" :disabled="commentsPage >= commentsPages" @click="goPage(commentsPage + 1)">下一页</button>
+          </div>
+        </div>
+      </section>
+
+      <footer class="site-footer">
+        <div>
+          <div class="footer-brand">DOU · PULSE / 抖音视频评论数据分析可视化系统</div>
+          <div>数据来源：抖音公开视频详情页的匿名可见评论。用户 ID 已哈希脱敏，不保存昵称与头像；仅用于课程学习与研究。</div>
+          <div>样本边界：未登录时每个视频最多展示 10 条一级评论，且并非全量；请不要把样本结论外推为平台整体民意。</div>
+        </div>
+        <div style="text-align: right;">
+          <div>{{ sourceLine }}</div>
+          <div>Python · Flask · SQLite · Vue 3 · ECharts · 大模型 API</div>
+          <div class="footer-links"><a href="https://github.com/Blueberry-QwQ/douyin-comment-insight" target="_blank" rel="noopener">GitHub 仓库</a><a href="#top">回到顶部 ↑</a></div>
+        </div>
+      </footer>
+    </template>
+
+    <div v-else class="panel" style="margin-top: 20px; text-align: center; color: var(--muted); padding: 70px 20px;">
+      <div style="color: var(--cyan); letter-spacing: .18em; font-size: 12px; margin-bottom: 12px;">LOADING SAMPLE</div>
+      <div style="font-size: 22px; color: #dbe6f3;">正在载入评论洞察看板…</div>
+      <div style="font-size: 12px; margin-top: 10px;">首次加载需要读取本地 SQLite 数据</div>
+    </div>
+    <div v-if="error" class="panel" style="margin-top: 18px; border-color: rgba(255,77,109,.28); color: #ff8da1; padding: 18px 22px; font-size: 13px;">
+      {{ error }}
+    </div>
+  </main>
+
+  <transition name="toast">
+    <div v-if="toast" class="toast">{{ toast }}</div>
+  </transition>
+</div>
+<script src="/static/js/app.js"></script>
+</body>
+</html>
