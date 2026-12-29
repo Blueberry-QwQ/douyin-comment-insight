@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
+from collections import OrderedDict
 from contextlib import closing
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +33,9 @@ from douyin_insight.topics import tfidf_keywords
 
 FILTER_KEYS = ("category", "video_id", "sentiment", "start", "end")
 SENTIMENT_LABELS = {"positive": "正向", "neutral": "中性", "negative": "负向"}
+_DASHBOARD_CACHE: "OrderedDict[tuple, dict[str, Any]]" = OrderedDict()
+_DASHBOARD_CACHE_LOCK = threading.Lock()
+_DASHBOARD_CACHE_LIMIT = 64
 
 
 def _clean_filter(value: str | None) -> str | None:
@@ -208,16 +213,16 @@ def dashboard_payload(connection: sqlite3.Connection, args: dict[str, str | None
         params,
     ).fetchall()
     regions = [dict(row) for row in region_rows]
-    topic_rows = connection.execute(
+    hour_rows = connection.execute(
         f"""
-        SELECT c.topic_id, c.topic_label, COUNT(*) AS count
-        {base_join}
-        GROUP BY c.topic_id, c.topic_label
-        ORDER BY count DESC
+        SELECT c.hour, COUNT(*) AS count
+        {base_join} AND c.hour IS NOT NULL
+        GROUP BY c.hour
         """,
         params,
     ).fetchall()
-    topics = [dict(row) for row in topic_rows]
+    hour_map = {int(row["hour"]): int(row["count"]) for row in hour_rows}
+    hourly = [{"hour": hour, "count": hour_map.get(hour, 0)} for hour in range(24)]
     # 领域情绪温度用于“全样本对比”，不随 category/video 的局部筛选而变化。
     # 这样即使正在看单个视频，也能把它放回整个样本的领域坐标中理解。
     category_rows = connection.execute(
@@ -241,7 +246,7 @@ def dashboard_payload(connection: sqlite3.Connection, args: dict[str, str | None
         for row in connection.execute(
             f"""
             SELECT c.cid, c.video_id, c.text_raw, c.sentiment, c.sentiment_score,
-                   c.like_count, c.topic_label, c.created_at, c.ip_label,
+                   c.like_count, c.created_at, c.ip_label,
                    v.title AS video_title, v.author, v.category
             {base_join}
             ORDER BY c.like_count DESC, c.created_at DESC
@@ -280,7 +285,7 @@ def dashboard_payload(connection: sqlite3.Connection, args: dict[str, str | None
         "sentiment": sentiment,
         "timeline": timeline,
         "regions": regions,
-        "topics": topics,
+        "hourly": hourly,
         "categories": categories,
         "category_options": all_categories,
         "keywords": keywords,
@@ -330,8 +335,29 @@ def create_app(db_path: str | Path = DB_PATH) -> Flask:
     def dashboard_api():
         require_db()
         args = {key: _clean_filter(request.args.get(key)) for key in FILTER_KEYS}
+        db_file = db_path_for_request()
+        try:
+            version = os.stat(db_file).st_mtime_ns
+        except OSError:
+            version = 0
+        cache_key = (db_file, version, tuple((key, args.get(key)) for key in FILTER_KEYS))
+        with _DASHBOARD_CACHE_LOCK:
+            cached = _DASHBOARD_CACHE.get(cache_key)
+            if cached is not None:
+                _DASHBOARD_CACHE.move_to_end(cache_key)
+                response = jsonify(cached)
+                response.headers["X-Cache"] = "HIT"
+                return response
         with with_db() as conn:
-            return jsonify(dashboard_payload(conn, args))
+            payload = dashboard_payload(conn, args)
+        with _DASHBOARD_CACHE_LOCK:
+            _DASHBOARD_CACHE[cache_key] = payload
+            _DASHBOARD_CACHE.move_to_end(cache_key)
+            while len(_DASHBOARD_CACHE) > _DASHBOARD_CACHE_LIMIT:
+                _DASHBOARD_CACHE.popitem(last=False)
+        response = jsonify(payload)
+        response.headers["X-Cache"] = "MISS"
+        return response
 
     @app.get("/api/comments")
     def comments_api():
@@ -365,7 +391,7 @@ def create_app(db_path: str | Path = DB_PATH) -> Flask:
                 SELECT c.cid, c.video_id, v.title AS video_title, v.author, v.category,
                        c.text_raw, c.text_clean, c.is_meaningful, c.like_count, c.reply_count,
                        c.ip_label, c.created_at, c.date, c.sentiment, c.sentiment_score,
-                       c.topic_id, c.topic_label
+                       c.hour, c.weekday
                 {base}
                 ORDER BY {order_by}
                 LIMIT ? OFFSET ?

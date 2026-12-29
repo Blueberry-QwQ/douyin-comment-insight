@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sqlite3
+from collections import Counter
 from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -124,7 +125,7 @@ def _scope_stats(connection: sqlite3.Connection, scope: str) -> tuple[dict[str, 
         f"""
         SELECT c.cid, c.video_id, v.title AS video_title, v.category, c.text_raw,
                c.text_clean, c.is_meaningful, c.sentiment, c.sentiment_score,
-               c.topic_label, c.like_count, c.reply_count, c.created_at, c.ip_label
+               c.like_count, c.reply_count, c.created_at, c.ip_label, c.hour
         FROM comments c JOIN videos v ON c.video_id = v.video_id
         {where}
         """,
@@ -141,17 +142,16 @@ def _scope_stats(connection: sqlite3.Connection, scope: str) -> tuple[dict[str, 
         "positive_rate": round(sentiment["positive"] / n * 100, 1) if n else 0.0,
         "neutral_rate": round(sentiment["neutral"] / n * 100, 1) if n else 0.0,
         "negative_rate": round(sentiment["negative"] / n * 100, 1) if n else 0.0,
-        "top_topics": [
-            {"topic": topic, "count": count}
-            for topic, count in connection.execute(
-                f"""
-                SELECT c.topic_label, COUNT(*) AS n
-                FROM comments c JOIN videos v ON c.video_id = v.video_id
-                {where}
-                GROUP BY c.topic_label ORDER BY n DESC LIMIT 6
-                """,
-                params,
-            ).fetchall()
+        "top_categories": [
+            {"category": category, "count": count}
+            for category, count in sorted(
+                Counter(c["category"] for c in comments).items(),
+                key=lambda item: (-item[1], item[0]),
+            )[:8]
+        ],
+        "hourly_counts": [
+            {"hour": hour, "count": count}
+            for hour, count in sorted(Counter(c["hour"] for c in comments if c["hour"] is not None).items())
         ],
         "keyword_candidates": [
             {"word": w, "weight": round(s, 4)}
@@ -188,7 +188,6 @@ def _prompt(stats: dict[str, Any], samples: list[dict[str, Any]], label: str) ->
             "video_title": c["video_title"],
             "text": c["text_raw"],
             "sentiment": c["sentiment"],
-            "topic": c["topic_label"],
             "likes": c["like_count"],
             "created_at": c["created_at"],
         }
@@ -203,7 +202,7 @@ def _prompt(stats: dict[str, Any], samples: list[dict[str, Any]], label: str) ->
         '  "summary": "80-140字的整体解读",\n'
         '  "key_findings": ["发现1", "发现2", "发现3"],\n'
         '  "sentiment_insight": "对情绪与争议点的说明",\n'
-        '  "topic_insight": "对讨论主题的说明",\n'
+        '  "content_insight": "对内容领域、讨论主题或关注点的说明",\n'
         '  "recommendations": ["建议1", "建议2"],\n'
         '  "cautions": ["局限或风险提示"],\n'
         '  "quotes": [{"cid": "样本中的cid", "reason": "为什么选它作代表，不超过20字"}]\n'
@@ -252,7 +251,7 @@ def _normalise_payload(payload: dict[str, Any], samples: list[dict[str, Any]]) -
         "summary": str(payload.get("summary") or ""),
         "key_findings": [str(x) for x in (payload.get("key_findings") or [])],
         "sentiment_insight": str(payload.get("sentiment_insight") or ""),
-        "topic_insight": str(payload.get("topic_insight") or ""),
+        "content_insight": str(payload.get("content_insight") or payload.get("topic_insight") or ""),
         "recommendations": [str(x) for x in (payload.get("recommendations") or [])],
         "cautions": [str(x) for x in (payload.get("cautions") or [])],
         "quotes": quotes,
@@ -297,7 +296,7 @@ def generate_insight(
 ) -> dict[str, Any]:
     """调用在线模型生成并写入 ai_insights；失败时抛出 AIUnavailable。"""
     if not ai_is_configured():
-        raise AIUnavailable("未配置在线模型；将使用预生成的 AI 洞察缓存")
+        raise AIUnavailable("未配置在线模型，当前展示预生成的 AI 洞察缓存")
     stats, samples, _ = _scope_stats(connection, scope)
     system, user = _prompt(stats, samples, scope_label(connection, scope))
     content = call_llm(system, user)
@@ -343,4 +342,3 @@ def ensure_cached_insight(connection: sqlite3.Connection, scope: str) -> dict[st
     if result is None:
         raise AIUnavailable("还没有 AI 洞察缓存，请先生成")
     return result
-

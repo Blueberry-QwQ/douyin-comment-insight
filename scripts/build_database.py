@@ -5,8 +5,8 @@
     data/raw/videos/*.json
         -> 评论清洗（去 URL/@/表情 token/标点）
         -> SnowNLP + 表情规则情感分析
-        -> TF-IDF 关键词 + KMeans 主题聚类
-        -> data/douyin_insight.db（raw_comments / comments / videos / topics）
+        -> TF-IDF 关键词、时段/地域/领域等聚合特征
+        -> data/douyin_insight.db（raw_comments / comments / videos）
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from douyin_insight.config import (  # noqa: E402
+    AI_CACHE_FILE,
     COVER_DIR,
     DB_PATH,
     RAW_VIDEO_DIR,
@@ -35,7 +36,7 @@ from douyin_insight.config import (  # noqa: E402
 from douyin_insight.database import connect, create_schema  # noqa: E402
 from douyin_insight.sentiment import classify_sentiment  # noqa: E402
 from douyin_insight.text_clean import clean_text, extract_emoji_tokens, is_meaningful  # noqa: E402
-from douyin_insight.topics import fit_topics, tfidf_keywords  # noqa: E402
+from douyin_insight.topics import tfidf_keywords  # noqa: E402
 
 jieba.setLogLevel("WARN")
 SHANGHAI_FORMAT = "%Y-%m-%dT%H:%M:%S%z"
@@ -118,7 +119,6 @@ def build(
     db_path: Path = DB_PATH,
     selection_path: Path = SELECTION_FILE,
     *,
-    n_clusters: int = 5,
     verbose: bool = True,
 ) -> dict[str, Any]:
     selection = load_selection(selection_path)
@@ -174,48 +174,10 @@ def build(
                     "snow_probability": result.snow_probability,
                     "emoji_score": result.emoji_score,
                     "sentiment_method": result.method,
-                    "topic_id": 0,
-                    "topic_label": "表情/短评",
-                    "topic_terms_json": "[]",
                 }
             )
 
-    # ---------- 2) 主题聚类（只对长度 >= 4 的有效文本） ----------
-    texts = [row["text_clean"] for row in clean_rows]
-    topic_objs, assignment = fit_topics(texts, n_clusters=n_clusters)
-    for doc_idx, (topic_id, label) in assignment.items():
-        topic_obj = next(t for t in topic_objs if t.topic_id == topic_id)
-        clean_rows[doc_idx]["topic_id"] = topic_id
-        clean_rows[doc_idx]["topic_label"] = label
-        clean_rows[doc_idx]["topic_terms_json"] = json.dumps(
-            [{"word": w, "weight": weight} for w, weight in topic_obj.terms],
-            ensure_ascii=False,
-        )
-    topics = [
-        {
-            "topic_id": 0,
-            "label": "表情/短评",
-            "terms_json": json.dumps(
-                [{"word": "表情符号", "weight": 0.0}, {"word": "短评", "weight": 0.0}],
-                ensure_ascii=False,
-            ),
-            "comment_count": sum(1 for r in clean_rows if r["topic_id"] == 0),
-        }
-    ]
-    topics.extend(
-        {
-            "topic_id": t.topic_id,
-            "label": t.label,
-            "terms_json": json.dumps(
-                [{"word": w, "weight": weight} for w, weight in t.terms],
-                ensure_ascii=False,
-            ),
-            "comment_count": sum(1 for r in clean_rows if r["topic_id"] == t.topic_id),
-        }
-        for t in topic_objs
-    )
-
-    # ---------- 3) 写入数据库 ----------
+    # ---------- 2) 写入数据库 ----------
     db_path.parent.mkdir(parents=True, exist_ok=True)
     # WAL 文件可能残留，重建前删除整个库与旁路文件。
     for suffix in ("", "-wal", "-shm"):
@@ -272,20 +234,14 @@ def build(
         INSERT INTO comments (
             cid, video_id, text_raw, text_clean, char_count, is_meaningful, emoji_tokens_json,
             like_count, reply_count, ip_label, created_at, date, hour, weekday, user_hash,
-            sentiment, sentiment_score, snow_probability, emoji_score, sentiment_method,
-            topic_id, topic_label, topic_terms_json
+            sentiment, sentiment_score, snow_probability, emoji_score, sentiment_method
         ) VALUES (
             :cid, :video_id, :text_raw, :text_clean, :char_count, :is_meaningful, :emoji_tokens_json,
             :like_count, :reply_count, :ip_label, :created_at, :date, :hour, :weekday, :user_hash,
-            :sentiment, :sentiment_score, :snow_probability, :emoji_score, :sentiment_method,
-            :topic_id, :topic_label, :topic_terms_json
+            :sentiment, :sentiment_score, :snow_probability, :emoji_score, :sentiment_method
         )
         """,
         clean_rows,
-    )
-    connection.executemany(
-        "INSERT INTO topics (topic_id, label, terms_json, comment_count) VALUES (?, ?, ?, ?)",
-        [(t["topic_id"], t["label"], t["terms_json"], t["comment_count"]) for t in topics],
     )
 
     meaningful_texts = [r["text_clean"] for r in clean_rows if r["is_meaningful"]]
@@ -293,9 +249,17 @@ def build(
     sentiment_counts = Counter(r["sentiment"] for r in clean_rows)
     sentiment_methods = Counter(r["sentiment_method"] for r in clean_rows)
     build_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    insight_entries: list[dict[str, Any]] = []
+    if AI_CACHE_FILE.exists():
+        try:
+            loaded = json.loads(AI_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(loaded, list):
+                insight_entries = loaded
+        except json.JSONDecodeError:
+            insight_entries = []
     meta = {
         "build_at": build_at,
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "source": "抖音公开视频详情页（匿名视图）",
         "privacy": "评论用户ID使用SHA-256截断哈希；不保存昵称、头像、sec_uid。",
         "anonymous_limit": "未登录时每个视频最多可见10条一级评论，本项目按视频分层抽样。",
@@ -304,20 +268,39 @@ def build(
         "meaningful_comments": str(len(meaningful_texts)),
         "sentiment_counts": json.dumps(sentiment_counts, ensure_ascii=False),
         "sentiment_methods": json.dumps(sentiment_methods, ensure_ascii=False),
-        "topic_count": str(len(topics)),
         "global_keywords": json.dumps(keywords, ensure_ascii=False),
         "collection_caveat": "匿名页面仅展示部分最新评论，数据结论仅代表该可见样本，不代表全部评论总体。",
+        "ai_insights": str(len(insight_entries)),
     }
     connection.executemany(
         "INSERT INTO meta (key, value) VALUES (?, ?)",
         list(meta.items()),
     )
+    if insight_entries:
+        connection.executemany(
+            """
+            INSERT OR REPLACE INTO ai_insights
+                (scope, scope_label, model, generated_at, payload_json, source)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    entry["scope"],
+                    entry.get("scope_label") or "",
+                    entry.get("model") or "",
+                    entry.get("generated_at") or "",
+                    json.dumps(entry.get("payload") or {}, ensure_ascii=False),
+                    entry.get("source") or "dsh_cached",
+                )
+                for entry in insight_entries
+            ],
+        )
     connection.commit()
 
     if verbose:
         print(f"videos={len(videos)} raw_comments={len(raw_rows)} clean_comments={len(clean_rows)}")
         print(f"meaningful={len(meaningful_texts)} sentiments={dict(sentiment_counts)}")
-        print(f"topics={[(t['topic_id'], t['label'], t['comment_count']) for t in topics]}")
+        print(f"ai_insights={len(insight_entries)}")
         print(f"top keywords={keywords[:12]}")
         print(f"database={db_path}")
     connection.close()
@@ -326,7 +309,6 @@ def build(
         "comments": len(clean_rows),
         "meaningful": len(meaningful_texts),
         "sentiments": dict(sentiment_counts),
-        "topics": topics,
         "keywords": keywords,
         "build_at": build_at,
     }
@@ -336,10 +318,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--db", type=Path, default=DB_PATH)
     parser.add_argument("--selection", type=Path, default=SELECTION_FILE)
-    parser.add_argument("--clusters", type=int, default=5)
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    build(args.db, args.selection, n_clusters=args.clusters)
+    build(args.db, args.selection)

@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="抖音视频评论数据分析可视化系统：情绪、主题、地域与互动的评论洞察看板。">
   <title>DOU · PULSE | 抖音视频评论洞察台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/css/style.css">
   <script src="/static/vendor/vue.global.prod.js"></script>
   <script src="/static/vendor/echarts.min.js"></script>
@@ -150,14 +151,14 @@
             <div class="ai-scope">{{ insights.scope_label }} <span>· {{ insights.model }} · {{ formatDate(insights.generated_at) }}</span></div>
             <h3 class="ai-headline">{{ insights.payload.headline }}</h3>
             <p class="ai-summary">{{ insights.payload.summary }}</p>
-            <div class="ai-notes" v-if="insights.payload.sentiment_insight || insights.payload.topic_insight">
+            <div class="ai-notes" v-if="insights.payload.sentiment_insight || insights.payload.content_insight">
               <div class="ai-note" v-if="insights.payload.sentiment_insight">
                 <b>情绪观察</b>
                 <p>{{ insights.payload.sentiment_insight }}</p>
               </div>
-              <div class="ai-note" v-if="insights.payload.topic_insight">
-                <b>主题观察</b>
-                <p>{{ insights.payload.topic_insight }}</p>
+              <div class="ai-note" v-if="insights.payload.content_insight">
+                <b>内容观察</b>
+                <p>{{ insights.payload.content_insight }}</p>
               </div>
             </div>
             <div class="ai-grid">
@@ -193,7 +194,7 @@
               <h2>情绪光谱</h2>
               <p class="panel-desc">正向 / 中性 / 负向的三色分布</p>
             </div>
-            <span class="panel-tag">SnowNLP + 表情规则</span>
+            <span class="panel-tag">情感词典 + 表情规则</span>
           </div>
           <div class="mood-wrap">
             <div ref="moodEl" class="chart"></div>
@@ -210,7 +211,7 @@
               <em>{{ item.rate }}%</em>
             </div>
           </div>
-          <div class="mood-foot">情绪分 = SnowNLP 概率与平台表情极性加权；纯表情评论按表情极性判断。</div>
+          <div class="mood-foot">情绪分 = 情感词典命中与平台表情极性加权；未检测到明确情感线索时记为中性。</div>
         </article>
       </section>
 
@@ -261,20 +262,17 @@
         <article class="panel span-4">
           <div class="panel-head">
             <div>
-              <div class="eyebrow">TOPIC CLUSTERS</div>
-              <h2>文本主题簇</h2>
-              <p class="panel-desc">对较长的有效文本做 TF-IDF + KMeans</p>
+              <div class="eyebrow">TEMPORAL RHYTHM</div>
+              <h2>评论时段节律</h2>
+              <p class="panel-desc">按小时聚合的评论声量分布</p>
             </div>
-            <span class="panel-tag">KMeans</span>
+            <span class="panel-tag">24h</span>
           </div>
-          <template v-if="clusterTopics.length">
-            <div ref="topicEl" class="chart chart-sm"></div>
-            <div class="mini-stats">
-              <div class="mini-stat"><span>进入聚类</span><b>{{ clusteredCount }} 条</b></div>
-              <div class="mini-stat"><span>表情/短评</span><b>{{ shortCommentCount }} 条</b></div>
-            </div>
-          </template>
-          <div v-else class="empty-state" style="margin-top: 58px;">当前筛选范围没有足够长的文本可供聚类。</div>
+          <div ref="hourEl" class="chart chart-sm"></div>
+          <div class="mini-stats">
+            <div class="mini-stat"><span>最活跃时段</span><b>{{ peakHourLabel }}</b></div>
+            <div class="mini-stat"><span>峰值评论</span><b>{{ peakHourCount }} 条</b></div>
+          </div>
         </article>
         <article class="panel span-4">
           <div class="panel-head">
@@ -364,11 +362,11 @@
           <table class="comments-table" v-if="comments.length">
             <thead>
               <tr>
-                <th style="width: 41%;">评论内容</th>
+                <th style="width: 43%;">评论内容</th>
                 <th style="width: 21%;">视频 / 领域</th>
                 <th style="width: 9%;">情绪</th>
-                <th style="width: 13%;">主题</th>
-                <th style="width: 7%;">点赞</th>
+                <th style="width: 10%;">情绪分</th>
+                <th style="width: 8%;">点赞</th>
                 <th style="width: 9%;">发布时间</th>
               </tr>
             </thead>
@@ -385,7 +383,7 @@
                   </div>
                 </td>
                 <td><span class="sentiment-badge" :class="item.sentiment">{{ sentimentLabel(item.sentiment) }}</span></td>
-                <td><div class="topic-cell" :title="item.topic_label">{{ item.topic_label || "表情/短评" }}</div></td>
+                <td class="num-cell">{{ formatScore(item.sentiment_score) }}</td>
                 <td class="num-cell">{{ formatNumber(item.like_count || 0) }}</td>
                 <td class="date-cell">{{ formatDateTime(item.created_at) }}</td>
               </tr>

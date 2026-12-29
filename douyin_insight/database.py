@@ -68,18 +68,7 @@ CREATE TABLE comments (
     snow_probability REAL,
     emoji_score REAL,
     sentiment_method TEXT,
-    topic_id INTEGER DEFAULT 0,
-    topic_label TEXT,
-    topic_terms_json TEXT,
-    FOREIGN KEY (video_id) REFERENCES videos(video_id),
-    FOREIGN KEY (topic_id) REFERENCES topics(topic_id)
-);
-
-CREATE TABLE topics (
-    topic_id INTEGER PRIMARY KEY,
-    label TEXT NOT NULL,
-    terms_json TEXT,
-    comment_count INTEGER DEFAULT 0
+    FOREIGN KEY (video_id) REFERENCES videos(video_id)
 );
 
 CREATE TABLE ai_insights (
@@ -99,7 +88,7 @@ CREATE TABLE meta (
 CREATE INDEX idx_comments_video ON comments(video_id);
 CREATE INDEX idx_comments_sentiment ON comments(sentiment);
 CREATE INDEX idx_comments_created ON comments(created_at);
-CREATE INDEX idx_comments_topic ON comments(topic_id);
+CREATE INDEX idx_comments_hour ON comments(hour);
 CREATE INDEX idx_comments_likes ON comments(like_count DESC);
 CREATE INDEX idx_comments_region ON comments(ip_label);
 CREATE INDEX idx_comments_meaningful ON comments(is_meaningful);
@@ -119,4 +108,3 @@ def connect(db_path: str | Path = DB_PATH) -> sqlite3.Connection:
 
 def create_schema(connection: sqlite3.Connection) -> None:
     connection.executescript(SCHEMA)
-

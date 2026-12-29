@@ -66,6 +66,9 @@ STOPWORDS = set(
     能 会 要 可 得 着 过 地 得 来着 哈哈 哈哈哈 哈哈哈哈 嘿嘿 呵呵 嘻嘻
     啊 啦 嘛 吧 呗 咯 喽 呐 喔 噢 哟 呀 哇 诶 欸 额 呃
     点赞 赞 支持 打卡 路过 前排 来了 报道 收藏 转发 已阅
+    起来 开始 终于 之前 之后 时候 还有 出来 一起 很多 特别 非常 真的 确实 其实
+    希望 所有 每个 这次 这种 那种 一定 肯定 好像 一样 这里 那里 这么 那么 多么
+    东西 事情 样子 一下下 一点点 有点点 看看 试试 等等 然后 而且 因为 所以
     """.split()
 )
 
@@ -106,4 +109,3 @@ def describe_noise(texts: list[str]) -> dict[str, int]:
         "meaningful": sum(1 for t in texts if is_meaningful(clean_text(t))),
         "empty_after_clean": sum(1 for t in texts if not clean_text(t)),
     }
-

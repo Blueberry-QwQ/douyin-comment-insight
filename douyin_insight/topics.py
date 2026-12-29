@@ -30,7 +30,8 @@ def tfidf_keywords(texts: Sequence[str], top_k: int = 60) -> list[tuple[str, flo
         token_pattern=None,
         lowercase=False,
         min_df=1,
-        max_df=0.85,
+        # 单视频筛选时可能只剩 1—4 条评论；此时 0.85 的 max_df 会小于 min_df。
+        max_df=0.85 if len(usable) >= 6 else 1.0,
         max_features=1200,
         sublinear_tf=True,
         norm="l2",

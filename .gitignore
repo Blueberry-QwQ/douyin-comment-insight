@@ -10,8 +10,11 @@ data/raw/
 
 # Local logs and temporary browser state
 *.log
+*.db-wal
+*.db-shm
 .playwright/
+.tmp_bench/
 
 # Temporary exports
 data/exports/_tmp/
-
+data/ai_context.json

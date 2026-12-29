@@ -68,7 +68,7 @@
       const timelineEl = ref(null);
       const wordEl = ref(null);
       const regionEl = ref(null);
-      const topicEl = ref(null);
+      const hourEl = ref(null);
       const categoryEl = ref(null);
       const charts = {};
 
@@ -111,17 +111,22 @@
           color: SENTIMENT[item.key]?.color || "#7f8aa3",
         }))
       );
-      const clusterTopics = computed(() =>
-        (dashboard.value?.topics || []).filter((item) => item.topic_id > 0 && item.count > 0)
+      const hourlySeries = computed(() =>
+        dashboard.value?.hourly?.length
+          ? dashboard.value.hourly
+          : Array.from({ length: 24 }, (_, hour) => ({ hour, count: 0 }))
       );
-      const clusteredCount = computed(() =>
-        clusterTopics.value.reduce((sum, item) => sum + Number(item.count || 0), 0)
-      );
-      const shortCommentCount = computed(() =>
-        (dashboard.value?.topics || [])
-          .filter((item) => item.topic_id === 0)
-          .reduce((sum, item) => sum + Number(item.count || 0), 0)
-      );
+      const peakHour = computed(() => {
+        const total = hourlySeries.value.reduce((sum, item) => sum + Number(item.count || 0), 0);
+        if (!total) return null;
+        return [...hourlySeries.value].sort((a, b) => Number(b.count) - Number(a.count))[0] || null;
+      });
+      const peakHourLabel = computed(() => {
+        if (!peakHour.value) return "—";
+        const hour = Number(peakHour.value.hour);
+        return `${String(hour).padStart(2, "0")}:00–${String((hour + 1) % 24).padStart(2, "0")}:00`;
+      });
+      const peakHourCount = computed(() => Number(peakHour.value?.count || 0));
       const topRegion = computed(() => (dashboard.value?.regions || [])[0] || null);
       const allCategories = computed(() => dashboard.value?.categories || []);
       const topCategory = computed(() => {
@@ -155,6 +160,11 @@
       function formatNumber(value) {
         const number = Number(value || 0);
         return new Intl.NumberFormat("zh-CN").format(number);
+      }
+
+      function formatScore(value) {
+        if (value === null || value === undefined) return "—";
+        return Number(value).toFixed(2);
       }
 
       function formatDate(iso) {
@@ -194,6 +204,9 @@
       }
 
       async function requestJson(url, options) {
+        if (typeof window.__staticRequest === "function") {
+          return window.__staticRequest(url, options);
+        }
         const response = await fetch(url, options);
         let data = null;
         try {
@@ -424,57 +437,66 @@
           );
         }
 
-        if (!clusterTopics.value.length) {
-          if (charts.topic) {
-            charts.topic.dispose();
-            delete charts.topic;
-          }
-        } else {
-          const topicChart = chartFor("topic", topicEl.value);
-          if (topicChart) {
-            const rows = [...clusterTopics.value].sort((a, b) => b.count - a.count).slice(0, 12);
-            topicChart.setOption(
-              {
-                textStyle,
-                tooltip: {
-                  ...TOOLTIP_STYLE,
-                  formatter: (p) => `${p.name}<br/><b>${p.value}</b> 条评论`,
+        const hourChart = chartFor("hour", hourEl.value);
+        if (hourChart) {
+          const rows = hourlySeries.value;
+          const peak = peakHour.value?.hour;
+          const hourTotal = rows.reduce((sum, row) => sum + Number(row.count || 0), 0);
+          hourChart.setOption(
+            {
+              textStyle,
+              tooltip: {
+                ...TOOLTIP_STYLE,
+                trigger: "axis",
+                axisPointer: { type: "shadow", shadowStyle: { color: "rgba(255,255,255,.04)" } },
+                formatter: (params) => {
+                  const row = rows[params[0]?.dataIndex];
+                  if (!row) return "";
+                  return `${String(row.hour).padStart(2, "0")}:00–${String((Number(row.hour) + 1) % 24).padStart(2, "0")}:00<br/>评论 <b>${row.count}</b> 条`;
                 },
-                series: [
-                  {
-                    type: "treemap",
-                    left: 0,
-                    right: 0,
-                    top: 0,
-                    bottom: 0,
-                    roam: false,
-                    nodeClick: false,
-                    breadcrumb: { show: false },
-                    label: {
-                      show: true,
-                      color: "rgba(255,255,255,.92)",
-                      fontSize: 11,
-                      lineHeight: 14,
-                      fontWeight: 600,
-                      formatter: (p) => String(p.name || "").replaceAll("/", " · "),
-                      overflow: "truncate",
-                    },
-                    upperLabel: { show: false },
-                    itemStyle: { borderColor: "#0b111c", borderWidth: 2, gapWidth: 2, borderRadius: 5 },
-                    levels: [
-                      { itemStyle: { borderWidth: 0, gapWidth: 2 }, upperLabel: { show: false } },
-                    ],
-                    data: rows.map((row, index) => ({
-                      name: row.topic_label,
-                      value: row.count,
-                      itemStyle: { color: hexToRgba(PALETTE[(index + 1) % PALETTE.length], 0.28) },
-                    })),
-                  },
-                ],
               },
-              true
-            );
-          }
+              grid: { left: 4, right: 6, top: 12, bottom: 6, containLabel: true },
+              xAxis: {
+                type: "category",
+                data: rows.map((row) => String(row.hour).padStart(2, "0")),
+                axisLabel: { color: "#7f8da4", fontSize: 10, interval: 3, formatter: (value) => `${value}:00` },
+                axisLine: { lineStyle: { color: "rgba(255,255,255,.10)" } },
+                axisTick: { show: false },
+              },
+              yAxis: {
+                type: "value",
+                minInterval: 1,
+                axisLine: { show: false },
+                axisTick: { show: false },
+                axisLabel: { color: "#7f8da4", fontSize: 10 },
+                splitLine: { lineStyle: { color: "rgba(255,255,255,.055)", type: "dashed" } },
+              },
+              series: [
+                {
+                  type: "bar",
+                  barWidth: "55%",
+                  data: rows.map((row) => ({
+                    value: row.count,
+                    itemStyle: {
+                      color:
+                        row.hour === peak
+                          ? new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                              { offset: 0, color: "#ffb648" },
+                              { offset: 1, color: "rgba(255,182,72,.35)" },
+                            ])
+                          : new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+                              { offset: 0, color: "#27bdb5" },
+                              { offset: 1, color: "rgba(39,189,181,.14)" },
+                            ]),
+                      borderRadius: [4, 4, 0, 0],
+                    },
+                  })),
+                },
+              ],
+              graphic: hourTotal ? [] : [emptyGraphic("当前范围暂无时段数据")],
+            },
+            true
+          );
         }
 
         const categoryChart = chartFor("category", categoryEl.value);
@@ -708,9 +730,8 @@
         currentVideo,
         galleryVideos,
         sentimentLegend,
-        clusterTopics,
-        clusteredCount,
-        shortCommentCount,
+        peakHourLabel,
+        peakHourCount,
         topRegion,
         allCategories,
         topCategory,
@@ -729,9 +750,10 @@
         timelineEl,
         wordEl,
         regionEl,
-        topicEl,
+        hourEl,
         categoryEl,
         formatNumber,
+        formatScore,
         formatDate,
         formatDateTime,
         sentimentLabel,
