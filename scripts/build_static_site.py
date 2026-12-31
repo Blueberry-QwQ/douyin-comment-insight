@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+import argparse
 import shutil
 import sqlite3
 import sys
@@ -54,7 +55,7 @@ def load_all_comments(connection: sqlite3.Connection) -> list[dict]:
     return [dict(row) for row in rows]
 
 
-def build() -> dict:
+def build(base_href: str | None = None) -> dict:
     if not DB_PATH.exists():
         raise SystemExit("数据库不存在，请先运行 scripts/build_database.py")
     connection = connect(DB_PATH)
@@ -107,6 +108,8 @@ def build() -> dict:
     )
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     html = html.replace('href="/static/', 'href="static/').replace('src="/static/', 'src="static/')
+    if base_href:
+        html = html.replace("<head>", f'<head>\n  <base href="{base_href.rstrip("/")}/">', 1)
     script_line = '<script src="static/js/app.js"></script>'
     replacement = (
         '<script src="data/static_bundle.js"></script>\n'
@@ -145,4 +148,10 @@ def build() -> dict:
 
 
 if __name__ == "__main__":
-    print(json.dumps(build(), ensure_ascii=False, indent=2))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--base-href",
+        help="可选的 <base href>，例如部署时指向 GitHub 仓库的 jsDelivr 资产目录",
+    )
+    args = parser.parse_args()
+    print(json.dumps(build(args.base_href), ensure_ascii=False, indent=2))

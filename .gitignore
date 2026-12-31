@@ -18,3 +18,20 @@ data/raw/
 # Temporary exports
 data/exports/_tmp/
 data/ai_context.json
+
+# Submission archives are generated locally and delivered separately.
+deliverables/*.zip
+
+# Private course materials (not part of the public source repository)
+report/
+templates/
+deliverables/
+docs/AI_USAGE.md
+docs/sentiment_eval.md
+docs/topic_modeling_ablation.md
+docs/benchmark_results.json
+docs/视频录制脚本.md
+docs/screenshots/
+
+# Local runtime caches
+jieba.cache

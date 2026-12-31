@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
+  <base href="https://cdn.jsdelivr.net/gh/Blueberry-QwQ/douyin-comment-insight@main/docs/">
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="抖音视频评论数据分析可视化系统：情绪、主题、地域与互动的评论洞察看板。">
@@ -177,7 +178,7 @@
             </div>
             <div class="ai-quotes" v-if="insights.payload.quotes && insights.payload.quotes.length">
               <div class="ai-quote" v-for="q in insights.payload.quotes.slice(0, 2)" :key="q.cid">
-                <p>“{{ q.text }}”</p>
+                <p>“{{ displayText(q.text) }}”</p>
                 <span>{{ q.video_title }} <em v-if="q.reason">· {{ q.reason }}</em></span>
               </div>
             </div>
@@ -373,7 +374,7 @@
             <tbody>
               <tr v-for="item in comments" :key="item.cid">
                 <td>
-                  <div class="comment-text" :title="item.text_raw">{{ item.text_raw || "（空评论文本）" }}</div>
+                  <div class="comment-text" :title="displayText(item.text_raw)">{{ item.text_raw ? displayText(item.text_raw) : "（空评论文本）" }}</div>
                   <div class="comment-meta">{{ item.ip_label || "未知属地" }} · {{ item.is_meaningful ? "有效文本" : "表情/短评" }}</div>
                 </td>
                 <td>
