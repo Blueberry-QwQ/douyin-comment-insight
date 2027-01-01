@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="DOU PULSE 本地自定义采集任务：指定视频、视频列表、博主系列或领域候选，采集公开评论并进行分析。">
+  <meta name="description" content="DOU PULSE 本地自定义采集任务：指定视频、视频列表、博主系列或领域候选，匿名或使用本机扫码保存的登录态，只读采集公开评论并进行分析。">
   <title>自定义采集任务 · DOU PULSE</title>
   <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
   <link rel="stylesheet" href="/static/css/style.css">
@@ -40,18 +40,45 @@
       <div>
         <div class="hero-kicker">CUSTOM COLLECTION · LOCAL ONLY</div>
         <h1>把指定视频，<span class="grad-text">拆成评论样本</span>。</h1>
-        <p>输入一个视频、一组视频、一个博主主页或一个领域，系统在本机后台检索候选、采集公开评论，并用同一套分析流程生成任务专属看板。</p>
+        <p>输入一个视频、一组视频、一个博主主页或一个领域，系统在本机后台检索候选、采集公开评论，并用同一套分析流程生成任务专属看板。默认为匿名访问，也可以由你本人在本机扫码登录，选择只读的本机登录态。</p>
       </div>
       <aside class="panel safety-card">
         <div class="eyebrow">COLLECTION BOUNDARY</div>
-        <h3>当前为匿名公开采集</h3>
+        <h3>默认匿名，登录可选</h3>
         <ul>
-          <li>不登录、不读取账号 Cookie，不绕过验证码或登录墙。</li>
-          <li>每个视频最多约 10 条一级评论；遇到平台限制即停止。</li>
-          <li>可选楼中楼回复，默认关闭；所有任务数据只保存在本机。</li>
-          <li>抖音搜索页当前可能触发验证码；领域候选来自领域种子及其公开相关推荐，并非全平台榜单。</li>
+          <li>默认匿名公开访问；登录模式由你本人扫码授权，不保存密码或验证码。</li>
+          <li>登录缓存只放在项目外的专用目录，不进入 Git、数据库、报告或压缩包。</li>
+          <li>只读公开视频和评论，不自动点赞、评论、关注或私信；低频运行，遇验证码、登录墙或风控即停止，不绕过。</li>
+          <li>不保证登录后一定看到更多评论；候选检索仍使用匿名公开页，领域候选不是全平台榜单。</li>
         </ul>
       </aside>
+    </section>
+
+    <section class="panel auth-panel" aria-labelledby="auth-title">
+      <div class="auth-intro">
+        <div class="eyebrow">OPTIONAL LOCAL LOGIN</div>
+        <h2 id="auth-title">本机扫码登录</h2>
+        <p>只有你主动打开窗口并让本机采集任务选择“本机登录态”时才会使用。登录窗口由你本人扫码并确认；系统检测到会话后自动保存并关闭窗口，不会代你登录或操作账号。</p>
+      </div>
+      <div class="auth-body">
+        <div class="auth-status-row">
+          <span class="status-chip auth-chip" :class="authBadgeClass">{{ authLabel }}</span>
+          <span class="auth-saved-at" v-if="auth.logged_in">保存于 {{ formatDateTime(auth.saved_at) }}</span>
+        </div>
+        <p class="auth-message" :class="{ error: auth.state === 'failed' || !auth.available }">{{ auth.message || '正在读取登录状态…' }}</p>
+        <div class="auth-actions">
+          <button class="run-btn auth-primary" v-if="!auth.logged_in && !authActive" @click="startLogin" :disabled="authBusy || !auth.available">
+            <span v-if="authBusy" class="mini-spinner"></span>
+            {{ authBusy ? '正在处理…' : loginButtonLabel }}
+          </button>
+          <button class="secondary-btn" v-if="authActive" @click="cancelLogin" :disabled="authBusy || auth.state === 'cancelling'">{{ auth.state === 'cancelling' ? '正在取消…' : '取消登录窗口' }}</button>
+          <button class="secondary-btn" v-if="!authActive && auth.can_cleanup" @click="logoutAuth" :disabled="authBusy">{{ auth.logged_in ? '退出并清理登录态' : '清理专用登录目录' }}</button>
+          <button class="secondary-btn" @click="loadAuth()" :disabled="authBusy">刷新状态</button>
+        </div>
+        <p class="form-error" v-if="authError">{{ authError }}</p>
+        <p class="auth-path">专用目录（项目外）：<code>{{ auth.profile_dir || '加载中…' }}</code></p>
+        <p class="auth-fine">只保留 douyin.com 的会话 Cookie；浏览器临时配置、其他站点 Cookie、localStorage、账号昵称、头像和主页均不保存。会话只在本机使用，请勿复制或分享该目录。</p>
+      </div>
     </section>
 
     <div class="collect-grid">
@@ -107,6 +134,33 @@
           </label>
         </div>
 
+        <fieldset class="viewer-block">
+          <legend>评论采集访问方式</legend>
+          <div class="viewer-grid">
+            <label class="viewer-choice" :class="{ active: form.viewer_mode === 'anonymous' }">
+              <input v-model="form.viewer_mode" type="radio" value="anonymous" @change="clearFormError">
+              <span>
+                <b>匿名公开访问 <em class="default-tag">默认</em></b>
+                <small>每个视频固定约 10 条一级评论；无需登录。</small>
+              </span>
+            </label>
+            <label class="viewer-choice" :class="{ active: form.viewer_mode === 'authenticated', disabled: !auth.logged_in }">
+              <input v-model="form.viewer_mode" type="radio" value="authenticated" :disabled="!auth.logged_in" @change="clearFormError">
+              <span>
+                <b>本机登录态（只读）</b>
+                <small>{{ auth.logged_in ? '使用你本人扫码保存的会话，只读采集公开评论；不保证看到更多。' : '请先在上方完成本机扫码登录。' }}</small>
+              </span>
+            </label>
+          </div>
+        </fieldset>
+        <div class="auth-limit" v-if="form.viewer_mode === 'authenticated'">
+          <label class="field">
+            <span>每个视频最多保留多少条一级评论</span>
+            <input v-model.number="form.max_comments" type="number" min="1" max="100">
+          </label>
+          <p class="field-hint">默认 30，最大 100。上限是保留而不是保证；登录态失效、出现登录墙、验证码或风控时任务会失败并停止，不会自动按匿名继续。</p>
+        </div>
+
         <label class="check-row">
           <input v-model="form.include_replies" type="checkbox">
           <span>
@@ -126,7 +180,7 @@
           <span v-if="submitting" class="mini-spinner"></span>
           {{ submitting ? '正在创建任务…' : activeMode.action }}
         </button>
-        <p class="field-hint bottom-hint">高赞 Top N 与最低点赞门槛作用于已采集评论；不会改变匿名采集上限。任务数据保存在 data/tasks/，不会提交到 GitHub。</p>
+        <p class="field-hint bottom-hint">访问方式和一级评论上限只作用于评论采集；博主/领域候选仍按匿名公开页检索。高赞 Top N 与最低点赞门槛作用于已采集评论；任务数据保存在 data/tasks/，不会提交到 GitHub。</p>
       </section>
 
       <aside class="panel task-stage">
@@ -151,6 +205,8 @@
               <span>视频 {{ task.video_count || 0 }}</span>
               <span>评论 {{ task.comment_count || 0 }}</span>
               <span v-if="task.progress?.comments_collected !== undefined">已抓取 {{ task.progress.comments_collected }} 条</span>
+              <span v-if="task.options?.viewer_mode">访问：{{ viewerLabel(task.options.viewer_mode) }}</span>
+              <span v-if="task.options?.viewer_mode === 'authenticated'">一级评论上限 {{ task.options.max_comments }} 条/视频</span>
             </div>
           </div>
 
@@ -237,7 +293,7 @@
         <button class="task-row" v-for="item in tasks" :key="item.task_id" @click="loadTask(item.task_id)">
           <span class="task-row-main">
             <b>{{ item.title }}</b>
-            <small>{{ formatDateTime(item.created_at) }} · {{ modeLabel(item.mode) }}</small>
+            <small>{{ formatDateTime(item.created_at) }} · {{ modeLabel(item.mode) }} · {{ viewerLabel(item.options?.viewer_mode) }}</small>
           </span>
           <span class="status-chip small" :class="item.status">{{ statusLabel(item.status) }}</span>
           <span class="task-row-counts">{{ item.video_count || 0 }} 视频 / {{ item.comment_count || 0 }} 评论</span>

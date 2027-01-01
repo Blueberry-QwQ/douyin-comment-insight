@@ -14,6 +14,7 @@ import threading
 from collections import OrderedDict
 from contextlib import closing
 from datetime import datetime
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from douyin_insight.ai import (
     resolve_scope,
     scope_from_filters,
 )
+from douyin_insight.auth import AuthError, AuthStateError, DouyinAuthManager
 from douyin_insight.config import DB_PATH, STATIC_DIR, TASK_DIR
 from douyin_insight.database import connect
 from douyin_insight.task_ai import generate_task_insight, task_ai_scope
@@ -44,6 +46,16 @@ SENTIMENT_LABELS = {"positive": "正向", "neutral": "中性", "negative": "负�
 _DASHBOARD_CACHE: "OrderedDict[tuple, dict[str, Any]]" = OrderedDict()
 _DASHBOARD_CACHE_LOCK = threading.Lock()
 _DASHBOARD_CACHE_LIMIT = 64
+
+
+def _is_loopback_address(value: str | None) -> bool:
+    address = str(value or "").strip()
+    if address.lower().startswith("::ffff:"):
+        address = address[7:]
+    try:
+        return ip_address(address).is_loopback
+    except ValueError:
+        return False
 
 
 def _clean_filter(value: str | None) -> str | None:
@@ -362,17 +374,25 @@ def dashboard_payload(connection: sqlite3.Connection, args: dict[str, str | None
     }
 
 
-def create_app(db_path: str | Path = DB_PATH, task_dir: str | Path | None = None) -> Flask:
+def create_app(
+    db_path: str | Path = DB_PATH,
+    task_dir: str | Path | None = None,
+    auth_manager=None,
+) -> Flask:
     app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
     app.config["DB_PATH"] = str(db_path)
     app.config["TASK_DIR"] = str(task_dir or TASK_DIR)
     app.config["JSON_AS_ASCII"] = False
     app.json.ensure_ascii = False
+    if auth_manager is None:
+        auth_manager = DouyinAuthManager()
     task_manager = TaskManager(
         baseline_db_path=Path(app.config["DB_PATH"]),
         task_dir=Path(app.config["TASK_DIR"]),
+        auth_manager=auth_manager,
     )
     app.extensions["task_manager"] = task_manager
+    app.extensions["auth_manager"] = auth_manager
 
     def db_path_for_request() -> str:
         return app.config["DB_PATH"]
@@ -421,6 +441,30 @@ def create_app(db_path: str | Path = DB_PATH, task_dir: str | Path | None = None
 
         return parse("min_likes", default_min, 10_000_000), parse("top_per_video", default_top, 200)
 
+    def auth_payload():
+        response = jsonify({"auth": auth_manager.status()})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    # ------------------------------------------------------------ local guard
+    @app.before_request
+    def local_management_guard():
+        path = request.path.rstrip("/") or "/"
+        managed = (
+            path == "/collect"
+            or path.startswith("/api/auth")
+            or path.startswith("/api/tasks")
+        )
+        if managed and not _is_loopback_address(request.remote_addr):
+            return jsonify({"error": "采集任务与登录管理仅允许在本机访问。"}), 403
+        if (
+            request.method != "GET"
+            and path.startswith("/api/auth/")
+            and request.headers.get("X-DOU-PULSE-LOCAL") != "1"
+        ):
+            return jsonify({"error": "登录管理请求必须由本机采集页面发起。"}), 403
+        return None
+
     # ------------------------------------------------------------------ pages
     @app.get("/")
     @app.get("/index.html")
@@ -441,8 +485,33 @@ def create_app(db_path: str | Path = DB_PATH, task_dir: str | Path | None = None
                 "exists": Path(db_path_for_request()).exists(),
                 "mode": "local",
                 "custom_tasks": True,
+                "login_mode": True,
             }
         )
+
+    # ---------------------------------------------------------- local login
+    @app.get("/api/auth/status")
+    def auth_status_api():
+        return auth_payload()
+
+    @app.post("/api/auth/login")
+    def auth_login_api():
+        auth_manager.start_login()
+        return auth_payload()
+
+    @app.post("/api/auth/cancel")
+    def auth_cancel_api():
+        auth_manager.cancel_login()
+        return auth_payload()
+
+    @app.post("/api/auth/logout")
+    def auth_logout_api():
+        if task_manager.has_unfinished_authenticated_tasks():
+            raise AuthStateError(
+                "仍有使用本机登录态的任务处于待确认或运行状态，请先完成或取消这些任务，再退出并清理。"
+            )
+        auth_manager.logout()
+        return auth_payload()
 
     @app.get("/api/meta")
     def meta_api():
@@ -679,6 +748,14 @@ def create_app(db_path: str | Path = DB_PATH, task_dir: str | Path | None = None
 
     @app.errorhandler(TaskValidationError)
     def task_validation_error(err):
+        return jsonify({"error": str(err)}), 400
+
+    @app.errorhandler(AuthStateError)
+    def auth_state_error(err):
+        return jsonify({"error": str(err)}), 409
+
+    @app.errorhandler(AuthError)
+    def auth_error(err):
         return jsonify({"error": str(err)}), 400
 
     @app.errorhandler(404)

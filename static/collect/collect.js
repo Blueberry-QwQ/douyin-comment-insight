@@ -4,6 +4,32 @@
   const { createApp, ref, reactive, computed, onMounted, onBeforeUnmount } = Vue;
   const MAX_VIDEOS = 20;
   const ACTIVE = new Set(["queued", "discovering", "running", "cancelling"]);
+  const AUTH_ACTIVE = new Set(["opening", "waiting", "saving", "cancelling"]);
+  const AUTH_HEADERS = { "X-DOU-PULSE-LOCAL": "1" };
+  const AUTH_STATUS_LABELS = {
+    not_logged_in: "未保存登录态",
+    opening: "启动登录窗口",
+    waiting: "等待你扫码",
+    saving: "保存登录态",
+    cancelling: "正在取消",
+    saved: "本机已保存",
+    invalid: "登录态已失效",
+    failed: "登录窗口失败",
+    cancelled: "登录窗口已取消",
+  };
+  const DEFAULT_AUTH = {
+    state: "not_logged_in",
+    logged_in: false,
+    active: false,
+    message: "正在读取本机登录状态…",
+    error: null,
+    available: true,
+    profile_dir: "",
+    profile_present: false,
+    can_cleanup: false,
+    saved_at: null,
+    limits: { anonymous: 10, authenticated_default: 30, authenticated_max: 100 },
+  };
   const STATUS_LABELS = {
     queued: "排队中",
     discovering: "检索候选",
@@ -33,7 +59,7 @@
       inputLabel: "视频链接或视频 ID",
       placeholder: "https://www.douyin.com/video/… 或 15–22 位视频 ID",
       action: "开始采集这个视频",
-      hint: "支持抖音视频链接、分享文本中的视频 ID。匿名可见范围最多约 10 条一级评论；是否包含回复由下方开关决定。",
+      hint: "支持抖音视频链接、分享文本中的视频 ID。一级评论上限由上方访问方式决定：匿名约 10 条，本机登录态可按需提高；楼中楼默认关闭。",
     },
     {
       key: "links",
@@ -51,7 +77,7 @@
       inputLabel: "博主主页链接",
       placeholder: "https://www.douyin.com/user/…",
       action: "检索博主作品",
-      hint: "先匿名读取主页上当前可获取的公开作品，列出候选后再由你确认。匿名页面可能只显示首批作品，不保证读取全部历史视频。",
+      hint: "先按匿名公开页读取主页上当前可获取的作品，列出候选后再由你确认。候选检索不使用登录态；匿名页面可能只显示首批作品，不保证读取全部历史视频。",
     },
     {
       key: "domain",
@@ -60,7 +86,7 @@
       inputLabel: "领域",
       placeholder: "例如：科技AI、健身跟练、手工创意",
       action: "检索领域候选",
-      hint: "匿名抖音搜索页当前可能触发验证码，不使用绕过方式；候选来自基线领域种子及公开相关推荐，并按点赞数整理，并非全平台榜单。确认后才会采集。",
+      hint: "抖音搜索页当前可能触发验证码，不使用绕过方式；领域候选来自基线领域种子及公开相关推荐，并按点赞数整理，并非全平台榜单。候选检索不使用登录态，确认后才会采集。",
     },
   ];
 
@@ -76,6 +102,8 @@
         top_per_video: "",
         author_sort: "likes",
         candidate_limit: 20,
+        viewer_mode: "anonymous",
+        max_comments: 30,
       });
       const categories = ref([]);
       const formError = ref("");
@@ -86,13 +114,32 @@
       const tasks = ref([]);
       const selectedIds = ref([]);
       const quickCount = ref(5);
+      const auth = ref({ ...DEFAULT_AUTH, limits: { ...DEFAULT_AUTH.limits } });
+      const authError = ref("");
+      const authBusy = ref(false);
       let pollTimer = null;
       let polling = false;
+      let authPollTimer = null;
+      let authPolling = false;
+      let authPollFailures = 0;
 
       const modeOptions = MODE_OPTIONS;
       const maxVideos = MAX_VIDEOS;
       const activeMode = computed(() => MODE_OPTIONS.find((item) => item.key === form.mode) || MODE_OPTIONS[0]);
       const needsDiscovery = computed(() => form.mode === "author" || form.mode === "domain");
+      const authActive = computed(() => AUTH_ACTIVE.has(auth.value.state) || Boolean(auth.value.active));
+      const authLabel = computed(() => AUTH_STATUS_LABELS[auth.value.state] || auth.value.state || "状态未知");
+      const authBadgeClass = computed(() => {
+        const state = auth.value.state;
+        if (state === "saved") return "completed";
+        if (state === "failed" || state === "invalid") return "failed";
+        if (state === "cancelled") return "cancelled";
+        if (state === "opening" || state === "waiting" || state === "saving" || state === "cancelling") return "running";
+        return "";
+      });
+      const loginButtonLabel = computed(() => {
+        return ["failed", "invalid", "cancelled"].includes(auth.value.state) ? "重新打开登录窗口" : "打开登录窗口";
+      });
       const currentInput = computed({
         get: () => form.inputs[form.mode] || "",
         set: (value) => {
@@ -143,6 +190,10 @@
         return ORIGIN_LABELS[origin] || "候选视频";
       }
 
+      function viewerLabel(mode) {
+        return mode === "authenticated" ? "本机登录态（只读）" : "匿名";
+      }
+
       function formatNumber(value) {
         return new Intl.NumberFormat("zh-CN").format(Number(value || 0));
       }
@@ -180,6 +231,94 @@
         }
       }
 
+      function stopAuthPolling() {
+        if (authPollTimer) {
+          window.clearInterval(authPollTimer);
+          authPollTimer = null;
+        }
+      }
+
+      function ensureAuthPolling() {
+        if (!authPollTimer) {
+          authPollTimer = window.setInterval(() => loadAuth(true), 1000);
+        }
+      }
+
+      function applyAuth(next) {
+        const merged = {
+          ...DEFAULT_AUTH,
+          ...(auth.value || {}),
+          ...(next || {}),
+          limits: { ...DEFAULT_AUTH.limits, ...((auth.value && auth.value.limits) || {}), ...((next && next.limits) || {}) },
+        };
+        auth.value = merged;
+        if (!merged.logged_in && form.viewer_mode === "authenticated") {
+          form.viewer_mode = "anonymous";
+        }
+        if (merged.active) {
+          ensureAuthPolling();
+        } else {
+          stopAuthPolling();
+        }
+      }
+
+      async function loadAuth(silent = false) {
+        try {
+          const data = await api("/api/auth/status");
+          authPollFailures = 0;
+          applyAuth(data.auth);
+          if (silent !== true) authError.value = "";
+        } catch (err) {
+          if (silent === true) {
+            authPollFailures += 1;
+            if (authPollFailures >= 5) stopAuthPolling();
+          } else {
+            authError.value = `读取登录状态失败：${err.message}`;
+          }
+        }
+      }
+
+      async function startLogin() {
+        authError.value = "";
+        authBusy.value = true;
+        try {
+          const data = await api("/api/auth/login", { method: "POST", headers: AUTH_HEADERS });
+          applyAuth(data.auth);
+        } catch (err) {
+          authError.value = err.message || "打开登录窗口失败";
+          await loadAuth(true);
+        } finally {
+          authBusy.value = false;
+        }
+      }
+
+      async function cancelLogin() {
+        authError.value = "";
+        authBusy.value = true;
+        try {
+          const data = await api("/api/auth/cancel", { method: "POST", headers: AUTH_HEADERS });
+          applyAuth(data.auth);
+        } catch (err) {
+          authError.value = err.message || "取消登录失败";
+        } finally {
+          authBusy.value = false;
+        }
+      }
+
+      async function logoutAuth() {
+        authError.value = "";
+        authBusy.value = true;
+        try {
+          const data = await api("/api/auth/logout", { method: "POST", headers: AUTH_HEADERS });
+          applyAuth(data.auth);
+        } catch (err) {
+          authError.value = err.message || "清理登录态失败";
+          await loadAuth(true);
+        } finally {
+          authBusy.value = false;
+        }
+      }
+
       async function pollTask() {
         if (polling || !task.value) return;
         const current = task.value;
@@ -194,7 +333,7 @@
           const wasActive = isActiveStatus(task.value.status);
           applyTask(data.task);
           if (wasActive && !isActiveStatus(data.task.status)) {
-            await loadTasks();
+            await Promise.all([loadTasks(), loadAuth(true)]);
           }
         } catch (err) {
           // A transient poll failure should not destroy the current task view.
@@ -291,11 +430,19 @@
         let topPerVideo;
         let candidateLimit;
         let replyLimit;
+        let maxComments = 10;
         try {
           minLikes = parseOptionalInt(form.min_likes, "全局最低点赞数", { min: 0, max: 10_000_000 });
           topPerVideo = parseOptionalInt(form.top_per_video, "每视频 Top N", { min: 1, max: 200 });
           candidateLimit = parseOptionalInt(form.candidate_limit, "候选数量上限", { allowEmpty: false, min: 1, max: 60 });
           replyLimit = parseOptionalInt(form.reply_limit, "每个视频楼中楼回复上限", { allowEmpty: false, min: 1, max: 200 });
+          if (form.viewer_mode === "authenticated") {
+            if (!auth.value.logged_in) {
+              throw new Error("还没有保存本机登录态，请先打开登录窗口完成扫码登录。");
+            }
+            const maxAllowed = Number(auth.value.limits?.authenticated_max || 100);
+            maxComments = parseOptionalInt(form.max_comments, "每视频一级评论上限", { allowEmpty: false, min: 1, max: maxAllowed });
+          }
         } catch (err) {
           formError.value = err.message;
           return;
@@ -316,6 +463,8 @@
                 top_per_video: topPerVideo,
                 author_sort: form.author_sort,
                 candidate_limit: candidateLimit,
+                viewer_mode: form.viewer_mode,
+                max_comments: maxComments,
               },
             }),
           });
@@ -383,14 +532,17 @@
       }
 
       onMounted(async () => {
-        await Promise.all([loadTasks(), loadCategories()]);
+        await Promise.all([loadTasks(), loadCategories(), loadAuth(true)]);
         if (tasks.value.length) {
           const preferred = tasks.value.find((item) => isActiveStatus(item.status) || item.status === "candidate_ready") || tasks.value[0];
           await loadTask(preferred.task_id);
         }
       });
 
-      onBeforeUnmount(() => stopPolling());
+      onBeforeUnmount(() => {
+        stopPolling();
+        stopAuthPolling();
+      });
 
       return {
         form,
@@ -403,15 +555,23 @@
         tasks,
         selectedIds,
         quickCount,
+        auth,
+        authError,
+        authBusy,
         modeOptions,
         maxVideos,
         activeMode,
         needsDiscovery,
         currentInput,
         progressPercent,
+        authActive,
+        authLabel,
+        authBadgeClass,
+        loginButtonLabel,
         statusLabel,
         modeLabel,
         originLabel,
+        viewerLabel,
         formatNumber,
         formatDate,
         formatDateTime,
@@ -424,6 +584,10 @@
         clearSelection,
         loadTasks,
         loadTask,
+        loadAuth,
+        startLogin,
+        cancelLogin,
+        logoutAuth,
       };
     },
   }).mount("#app");

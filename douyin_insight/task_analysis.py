@@ -244,13 +244,33 @@ def build_task_database(
     top_level_count = len(clean_rows) - reply_count
 
     include_replies = bool(options.get("include_replies"))
+    viewer_mode = "authenticated" if options.get("viewer_mode") == "authenticated" else "anonymous"
+    comment_limit = int(
+        options.get("max_comments")
+        or (30 if viewer_mode == "authenticated" else 10)
+    )
     meta = {
         "build_at": build_at,
         "schema_version": "1.1",
-        "source": "自定义采集任务：抖音公开视频页（匿名视图）",
-        "privacy": "评论用户ID使用SHA-256截断哈希；不保存昵称、头像、sec_uid。",
-        "viewer_state": "anonymous_not_logged_in",
-        "anonymous_limit": "未登录时每个视频最多可见约10条一级评论；本任务在公开可见范围内采集。",
+        "source": (
+            "自定义采集任务：抖音公开视频页（本机登录态只读视图）"
+            if viewer_mode == "authenticated"
+            else "自定义采集任务：抖音公开视频页（匿名视图）"
+        ),
+        "privacy": "评论用户ID使用SHA-256截断哈希；不保存昵称、头像、sec_uid或登录Cookie。",
+        "viewer_mode": viewer_mode,
+        "viewer_state": (
+            "authenticated_local_session"
+            if viewer_mode == "authenticated"
+            else "anonymous_not_logged_in"
+        ),
+        "comment_limit": str(comment_limit),
+        "anonymous_limit": (
+            "本任务使用你本人授权并保存在项目外的本机登录态，只读访问公开视频评论；"
+            "每个视频保留的一级评论不会超过任务设置的上限。"
+            if viewer_mode == "authenticated"
+            else "未登录时每个视频最多可见约10条一级评论；本任务在公开可见范围内采集。"
+        ),
         "task_id": task_id,
         "task_label": label,
         "scope_label": label,

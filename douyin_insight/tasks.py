@@ -2,7 +2,9 @@
 
 The index lives in ``data/tasks/index.sqlite3``; each completed task has its
 own SQLite database under ``data/tasks/<task_id>.db``. Nothing in this module
-stores browser cookies, account credentials, or user session data.
+stores browser cookies, account credentials, or user session data. When a task
+explicitly selects the optional local login mode, the session file is read from
+the dedicated directory outside the project and is never copied into a task.
 """
 
 from __future__ import annotations
@@ -20,7 +22,11 @@ from typing import Any
 from urllib.parse import urlencode
 
 from . import collector
+from .auth import LOGIN_REQUIRED_MESSAGE
 from .config import (
+    ANONYMOUS_COMMENT_LIMIT,
+    LOGGED_IN_COMMENT_LIMIT_DEFAULT,
+    LOGGED_IN_COMMENT_LIMIT_MAX,
     MAX_CANDIDATES,
     MAX_TASK_VIDEOS,
     RAW_RELATED_DIR,
@@ -131,6 +137,22 @@ def normalize_options(raw: dict[str, Any] | None) -> dict[str, Any]:
         raise TaskValidationError("回复上限和候选数量上限必须是整数") from exc
     reply_limit = min(200, max(1, reply_limit))
     candidate_limit = min(MAX_CANDIDATES, max(1, candidate_limit))
+    viewer_mode = str(raw.get("viewer_mode") or "anonymous").strip().lower()
+    if viewer_mode not in {"anonymous", "authenticated"}:
+        raise TaskValidationError("访问方式必须是 anonymous（匿名）或 authenticated（本机登录态）")
+    if viewer_mode == "authenticated":
+        max_comments = _optional_int(
+            raw.get("max_comments"),
+            "每视频一级评论上限",
+            minimum=1,
+            maximum=LOGGED_IN_COMMENT_LIMIT_MAX,
+        )
+        if max_comments is None:
+            max_comments = LOGGED_IN_COMMENT_LIMIT_DEFAULT
+    else:
+        # The anonymous public view is fixed; never accept a requested higher
+        # cap as if it had been applied.
+        max_comments = ANONYMOUS_COMMENT_LIMIT
     options = {
         "label": label,
         "include_replies": _as_bool(raw.get("include_replies")),
@@ -139,6 +161,8 @@ def normalize_options(raw: dict[str, Any] | None) -> dict[str, Any]:
         "top_per_video": _optional_int(raw.get("top_per_video"), "每视频 Top N", minimum=1, maximum=200),
         "author_sort": "latest" if str(raw.get("author_sort")) == "latest" else "likes",
         "candidate_limit": candidate_limit,
+        "viewer_mode": viewer_mode,
+        "max_comments": max_comments,
     }
     return options
 
@@ -150,6 +174,7 @@ class TaskManager:
         baseline_db_path: str | Path,
         task_dir: str | Path = TASK_DIR,
         max_workers: int = 2,
+        auth_manager=None,
     ):
         self.baseline_db_path = Path(baseline_db_path)
         self.task_dir = Path(task_dir)
@@ -163,6 +188,34 @@ class TaskManager:
         self.collect_fn = collector.collect_videos
         self.build_fn = build_task_database
         self.insight_fn = generate_task_insight
+        self.auth_manager = auth_manager
+        self._authenticated_semaphore = threading.Semaphore(1)
+
+    def _authenticated_session_path(self) -> Path:
+        if self.auth_manager is None or not self.auth_manager.is_ready():
+            raise TaskValidationError(LOGIN_REQUIRED_MESSAGE)
+        session_path = self.auth_manager.session_path()
+        if session_path is None:
+            raise TaskValidationError(LOGIN_REQUIRED_MESSAGE)
+        return Path(session_path)
+
+    def has_unfinished_authenticated_tasks(self) -> bool:
+        """Whether pending/running work still depends on the local session."""
+        self.ensure_ready()
+        connection = self._connect()
+        try:
+            rows = connection.execute(
+                """
+                SELECT options_json FROM collection_tasks
+                WHERE status NOT IN ('completed', 'failed', 'cancelled')
+                """
+            ).fetchall()
+        finally:
+            connection.close()
+        return any(
+            _load_json(row["options_json"], {}).get("viewer_mode") == "authenticated"
+            for row in rows
+        )
 
     # ------------------------------------------------------------------ storage
     def _connect(self) -> sqlite3.Connection:
@@ -351,6 +404,8 @@ class TaskManager:
         options = normalize_options(payload.get("options") if "options" in payload else payload)
 
         selected_ids, title = self._parse_task_input(mode, text, options)
+        if options["viewer_mode"] == "authenticated":
+            self._authenticated_session_path()
 
         task_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
         initial_progress = (
@@ -416,6 +471,9 @@ class TaskManager:
             raise TaskValidationError("请至少选择一个候选视频")
         if len(selected) > MAX_TASK_VIDEOS:
             raise TaskValidationError(f"一次最多采集 {MAX_TASK_VIDEOS} 个视频")
+        options = _load_json(row.get("options_json"), {})
+        if options.get("viewer_mode") == "authenticated":
+            self._authenticated_session_path()
 
         progress = _load_json(row.get("progress_json"), {})
         progress.update({"stage": "已确认候选", "message": f"已选择 {len(selected)} 个视频，等待采集", "current": 0, "total": len(selected)})
@@ -587,12 +645,46 @@ class TaskManager:
                 error=None,
             )
             progress = self._progress_callback(task_id)
-            result = self.collect_fn(
-                selected,
-                options,
-                progress=progress,
-                cancel_event=cancel_event,
-            )
+            if options.get("viewer_mode") == "authenticated":
+                # One authenticated task at a time keeps browser access slow
+                # and predictable; anonymous tasks are unaffected.
+                acquired = False
+                try:
+                    acquired = self._authenticated_semaphore.acquire(blocking=False)
+                    if not acquired:
+                        progress({
+                            "stage": "等待登录态任务",
+                            "message": "本机登录态任务按顺序执行，正在等待前一个任务完成。",
+                        })
+                        while not acquired:
+                            collector.check_cancel(cancel_event)
+                            acquired = self._authenticated_semaphore.acquire(timeout=0.25)
+                    collector.check_cancel(cancel_event)
+                    session_path = self._authenticated_session_path()
+                    try:
+                        result = self.collect_fn(
+                            selected,
+                            options,
+                            progress=progress,
+                            cancel_event=cancel_event,
+                            storage_state=str(session_path),
+                        )
+                    except collector.LoginRequired:
+                        if self.auth_manager is not None:
+                            self.auth_manager.invalidate_session(
+                                "任务未通过本机登录态检查，已停止并忘记失效会话；请重新扫码登录后再创建任务。"
+                            )
+                        raise
+                finally:
+                    if acquired:
+                        self._authenticated_semaphore.release()
+            else:
+                result = self.collect_fn(
+                    selected,
+                    options,
+                    progress=progress,
+                    cancel_event=cancel_event,
+                )
             collector.check_cancel(cancel_event)
             records = result.get("records") or []
             errors = result.get("errors") or []

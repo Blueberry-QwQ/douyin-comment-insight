@@ -38,3 +38,9 @@ jieba.cache
 
 # Per-task crawl data and task index (runtime, never committed)
 data/tasks/
+
+# Optional local Douyin login state (kept outside the project by default).
+# These entries are defense in depth in case a custom path is misconfigured.
+douyin-login-profile/
+.douyin-login-profile/
+storage_state.json

@@ -9,11 +9,44 @@ import pytest
 
 from app import create_app
 from douyin_insight import collector
+from douyin_insight.auth import DouyinAuthManager
 from douyin_insight.config import DB_PATH
 from douyin_insight.domain_pool import discover_domain_candidates, match_domain
 from douyin_insight.database import connect
 from douyin_insight import task_ai
 from douyin_insight.task_analysis import build_task_database
+from douyin_insight.tasks import TaskValidationError, normalize_options
+
+
+LOCAL_HEADER = {"X-DOU-PULSE-LOCAL": "1"}
+
+
+def _login_state() -> dict:
+    return {
+        "cookies": [
+            {
+                "name": "sessionid",
+                "value": "unit-test-cookie-value-not-real",
+                "domain": ".douyin.com",
+                "path": "/",
+                "httpOnly": True,
+                "secure": True,
+            }
+        ],
+        "origins": [],
+    }
+
+
+def _sign_in(auth: DouyinAuthManager) -> None:
+    auth._capture_fn = lambda _event: _login_state()
+    auth.start_login()
+    deadline = time.time() + 5
+    while time.time() < deadline:
+        status = auth.status()
+        if status["state"] == "saved" and not status["active"]:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"login did not finish: {auth.status()}")
 
 
 def _comment(cid: str, text: str, likes: int, created_at: str, *, reply: bool = False, parent: str = "") -> dict:
@@ -89,12 +122,22 @@ def task_app(tmp_path, monkeypatch):
     monkeypatch.delenv("AI_API_BASE", raising=False)
     monkeypatch.delenv("AI_API_KEY", raising=False)
     monkeypatch.delenv("AI_MODEL", raising=False)
-    application = create_app(DB_PATH, task_dir=tmp_path / "tasks")
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    auth_manager = DouyinAuthManager(
+        profile_dir=tmp_path / "douyin-login-profile",
+        project_root=project_dir,
+    )
+    application = create_app(
+        DB_PATH,
+        task_dir=tmp_path / "tasks",
+        auth_manager=auth_manager,
+    )
     application.config.update(TESTING=True)
     manager = application.extensions["task_manager"]
     collected_records: dict[str, dict] = {}
 
-    def fake_collect(ids, options, *, progress=None, cancel_event=None):
+    def fake_collect(ids, options, *, progress=None, cancel_event=None, storage_state=None):
         if progress:
             progress({"stage": "正在采集视频评论", "message": "测试采集", "current": 0, "total": len(ids)})
         records = [collected_records.get(vid) or _record(vid, replies=bool(options.get("include_replies"))) for vid in ids]
@@ -388,3 +431,152 @@ def test_task_ai_online_path(tmp_path, monkeypatch):
     assert result["model"] == "fake-model"
     assert result["payload"]["headline"] == "在线模型生成的标题"
     assert result["payload"]["quotes"][0]["cid"] == "7000000000000000001-1"
+
+
+def test_login_mode_options_are_bounded():
+    anonymous = normalize_options({"viewer_mode": "anonymous", "max_comments": 100})
+    assert anonymous["viewer_mode"] == "anonymous"
+    assert anonymous["max_comments"] == 10
+    authenticated = normalize_options({"viewer_mode": "authenticated"})
+    assert authenticated["viewer_mode"] == "authenticated"
+    assert authenticated["max_comments"] == 30
+    with pytest.raises(TaskValidationError):
+        normalize_options({"viewer_mode": "authenticated", "max_comments": 101})
+    with pytest.raises(TaskValidationError):
+        normalize_options({"viewer_mode": "authenticated", "max_comments": 0})
+    with pytest.raises(TaskValidationError):
+        normalize_options({"viewer_mode": "cookie"})
+
+
+def test_authenticated_task_uses_local_session_and_limit(task_app):
+    app, manager, _records = task_app
+    auth = manager.auth_manager
+    client = app.test_client()
+    denied = client.post(
+        "/api/tasks",
+        json={
+            "mode": "video",
+            "input": "https://www.douyin.com/video/7000000000000000001",
+            "options": {"viewer_mode": "authenticated"},
+        },
+    )
+    assert denied.status_code == 400
+    assert "登录态" in denied.get_json()["error"]
+
+    _sign_in(auth)
+    captured: dict = {}
+
+    def collect_with_session(ids, options, *, progress=None, cancel_event=None, storage_state=None):
+        captured.update(
+            {
+                "ids": list(ids),
+                "viewer_mode": options.get("viewer_mode"),
+                "max_comments": options.get("max_comments"),
+                "storage_state": storage_state,
+            }
+        )
+        return {
+            "records": [_record(ids[0])],
+            "errors": [],
+            "requested": len(ids),
+            "completed": 1,
+        }
+
+    manager.collect_fn = collect_with_session
+    response = client.post(
+        "/api/tasks",
+        json={
+            "mode": "video",
+            "input": "https://www.douyin.com/video/7000000000000000001",
+            "options": {"viewer_mode": "authenticated", "max_comments": 25},
+        },
+    )
+    assert response.status_code == 201
+    task = _wait_task(client, response.get_json()["task"]["task_id"], {"completed"})
+    assert task["status"] == "completed"
+    assert captured["viewer_mode"] == "authenticated"
+    assert captured["max_comments"] == 25
+    assert Path(captured["storage_state"]) == auth.state_file
+    assert captured["storage_state"].endswith("storage_state.json")
+    assert task["options"]["viewer_mode"] == "authenticated"
+    assert task["options"]["max_comments"] == 25
+
+    dashboard = client.get(f"/api/dashboard?task_id={task['task_id']}").get_json()
+    assert dashboard["meta"]["viewer_mode"] == "authenticated"
+    assert dashboard["meta"]["viewer_state"] == "authenticated_local_session"
+    assert dashboard["meta"]["comment_limit"] == "25"
+
+
+def test_logout_is_blocked_while_authenticated_task_is_running(task_app):
+    app, manager, _records = task_app
+    auth = manager.auth_manager
+    _sign_in(auth)
+    started = threading.Event()
+
+    def slow_collect(ids, options, *, progress=None, cancel_event=None, storage_state=None):
+        started.set()
+        cancel_event.wait(5)
+        raise collector.Cancelled("测试取消")
+
+    manager.collect_fn = slow_collect
+    client = app.test_client()
+    response = client.post(
+        "/api/tasks",
+        json={
+            "mode": "video",
+            "input": "https://www.douyin.com/video/7000000000000000001",
+            "options": {"viewer_mode": "authenticated"},
+        },
+    )
+    assert response.status_code == 201
+    task_id = response.get_json()["task"]["task_id"]
+    assert started.wait(3)
+    blocked = client.post("/api/auth/logout", headers=LOCAL_HEADER)
+    assert blocked.status_code == 409
+    assert "任务" in blocked.get_json()["error"]
+    assert auth.is_ready()
+
+    cancelled = client.post(f"/api/tasks/{task_id}/cancel")
+    assert cancelled.status_code == 200
+    _wait_task(client, task_id, {"cancelled"})
+    cleaned = client.post("/api/auth/logout", headers=LOCAL_HEADER)
+    assert cleaned.status_code == 200
+    assert cleaned.get_json()["auth"]["logged_in"] is False
+
+
+def test_login_wall_failure_invalidates_session_instead_of_anonymous_fallback(task_app):
+    app, manager, _records = task_app
+    auth = manager.auth_manager
+    _sign_in(auth)
+
+    def blocked_collect(ids, options, *, progress=None, cancel_event=None, storage_state=None):
+        assert storage_state
+        raise collector.LoginRequired("模拟页面仍显示未登录评论输入区")
+
+    manager.collect_fn = blocked_collect
+    client = app.test_client()
+    response = client.post(
+        "/api/tasks",
+        json={
+            "mode": "video",
+            "input": "https://www.douyin.com/video/7000000000000000001",
+            "options": {"viewer_mode": "authenticated"},
+        },
+    )
+    assert response.status_code == 201
+    task = _wait_task(client, response.get_json()["task"]["task_id"], {"failed"})
+    assert task["status"] == "failed"
+    assert "登录" in task["error"] or "登录态" in task["error"]
+    status = auth.status()
+    assert status["logged_in"] is False
+    assert status["state"] == "invalid"
+    assert not auth.state_file.exists()
+    again = client.post(
+        "/api/tasks",
+        json={
+            "mode": "video",
+            "input": "https://www.douyin.com/video/7000000000000000001",
+            "options": {"viewer_mode": "authenticated"},
+        },
+    )
+    assert again.status_code == 400

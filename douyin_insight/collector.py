@@ -1,15 +1,16 @@
-"""Anonymous, bounded collection for custom tasks.
+"""Bounded, read-only collection for custom tasks.
 
 Design boundaries:
 - public video detail pages only;
-- no login, no cookies from the user's normal browser;
+- anonymous by default; an optional locally saved login session is only used
+  when the user explicitly selects it for a task;
 - no captcha bypass and no stealth fingerprinting;
-- at most about ten top-level comments per video (platform anonymous view);
+- at most about ten top-level comments per video anonymously, and a bounded
+  user-selected cap with a local session;
 - optional reply collection only through the page's normal expand controls.
 
 The module intentionally returns plain dictionaries so it can be replaced by
-fakes during tests and later extended with an explicitly opted-in local login
-session without touching the task queue.
+fakes during tests without touching the task queue.
 """
 
 from __future__ import annotations
@@ -19,13 +20,20 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 import requests
 from playwright.sync_api import Browser, Page, sync_playwright
 
-from .config import ANONYMOUS_COMMENT_LIMIT
+from .auth import LOGIN_REQUIRED_MESSAGE, has_login_cookies, load_storage_state
+from .config import (
+    ANONYMOUS_COMMENT_LIMIT,
+    AUTHENTICATED_TASK_DELAY_SECONDS,
+    LOGGED_IN_COMMENT_LIMIT_DEFAULT,
+    LOGGED_IN_COMMENT_LIMIT_MAX,
+)
 
 SHANGHAI = timezone(timedelta(hours=8))
 USER_HASH_SALT = "douyin-comment-insight-course-2026"
@@ -38,6 +46,10 @@ class CollectionError(RuntimeError):
 
 class AccessBlocked(CollectionError):
     """The public page presented a captcha/login/risk-control boundary."""
+
+
+class LoginRequired(CollectionError):
+    """A local-session task could not use a valid authenticated view."""
 
 
 class Cancelled(CollectionError):
@@ -244,6 +256,41 @@ def _check_captcha(page: Page) -> None:
         raise AccessBlocked(f"公开页面出现验证码中间页：{title[:80]}")
 
 
+def _has_visible_selector(page: Page, selector: str) -> bool:
+    try:
+        locator = page.locator(selector)
+        count = min(int(locator.count()), 8)
+    except Exception:
+        return False
+    for index in range(count):
+        try:
+            if locator.nth(index).is_visible():
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _assert_authenticated_view(context, page: Page) -> None:
+    """Fail closed if a selected local session is not actually logged in."""
+    try:
+        cookies = context.cookies("https://www.douyin.com/")
+    except Exception as exc:  # noqa: BLE001
+        raise LoginRequired(
+            "无法读取本机登录态或页面已关闭，任务已停止；请重新扫码登录。"
+        ) from exc
+    if not has_login_cookies(cookies):
+        raise LoginRequired(
+            "页面未识别到本机登录态，可能已经失效；任务已停止，"
+            "请回到采集页退出并清理，再重新扫码登录。"
+        )
+    if _has_visible_selector(page, ".comment-input-un-login-container"):
+        raise LoginRequired(
+            "页面仍显示未登录评论输入区，本机登录态可能已失效；任务已停止，"
+            "请重新扫码登录。"
+        )
+
+
 def _page_meta(item: dict[str, Any], index: int) -> dict[str, Any]:
     payload = item.get("payload") or {}
     return {
@@ -344,6 +391,7 @@ def _extract_comments(
     *,
     include_replies: bool,
     reply_limit: int,
+    limit: int = ANONYMOUS_COMMENT_LIMIT,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     pages = _dedupe_pages(state.top_pages)
     top_comments: list[dict[str, Any]] = []
@@ -365,7 +413,7 @@ def _extract_comments(
                     for raw_reply in preview:
                         if isinstance(raw_reply, dict):
                             preview_candidates.append((comment["cid"], raw_reply))
-    top_comments = top_comments[:ANONYMOUS_COMMENT_LIMIT]
+    top_comments = top_comments[: max(1, int(limit))]
     seen = {c["cid"] for c in top_comments if c.get("cid")}
 
     if include_replies:
@@ -394,21 +442,39 @@ def _extract_comments(
     return top_comments, replies[:reply_limit], pages
 
 
+def _unique_top_count(state: CaptureState) -> int:
+    seen: set[str] = set()
+    for page_item in state.top_pages:
+        for raw_comment in (page_item.get("payload") or {}).get("comments") or []:
+            cid = str(raw_comment.get("cid") or "")
+            if cid:
+                seen.add(cid)
+    return len(seen)
+
+
 def _collect_one(
     browser: Browser,
     video_id: str,
     *,
     include_replies: bool,
     reply_limit: int,
+    viewer_mode: str = "anonymous",
+    storage_state: str | None = None,
+    comment_limit: int = ANONYMOUS_COMMENT_LIMIT,
     cancel_event,
 ) -> dict[str, Any]:
     url = f"https://www.douyin.com/video/{video_id}"
     state = CaptureState()
-    context = browser.new_context(
-        locale="zh-CN",
-        viewport={"width": 1440, "height": 1000},
-        timezone_id="Asia/Shanghai",
-    )
+    context_options: dict[str, Any] = {
+        "locale": "zh-CN",
+        "viewport": {"width": 1440, "height": 1000},
+        "timezone_id": "Asia/Shanghai",
+    }
+    if viewer_mode == "authenticated":
+        if not storage_state:
+            raise LoginRequired(LOGIN_REQUIRED_MESSAGE)
+        context_options["storage_state"] = str(storage_state)
+    context = browser.new_context(**context_options)
     page = context.new_page()
     page.set_default_timeout(15000)
     page.route(
@@ -421,6 +487,8 @@ def _collect_one(
     try:
         check_cancel(cancel_event)
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        if viewer_mode == "authenticated":
+            _assert_authenticated_view(context, page)
         deadline = time.time() + 32
         while time.time() < deadline:
             check_cancel(cancel_event)
@@ -428,25 +496,37 @@ def _collect_one(
                 break
             page.wait_for_timeout(500)
         _check_captcha(page)
+        if viewer_mode == "authenticated":
+            _assert_authenticated_view(context, page)
         _dismiss_login_modal(page)
+        if viewer_mode == "authenticated":
+            _assert_authenticated_view(context, page)
 
-        for _ in range(5):
+        if viewer_mode == "authenticated":
+            max_scroll_rounds = min(16, max(5, (comment_limit + 9) // 10 + 2))
+            max_pages = min(12, max(2, (comment_limit + 9) // 10))
+        else:
+            max_scroll_rounds, max_pages = 5, 2
+        for _ in range(max_scroll_rounds):
             check_cancel(cancel_event)
-            if len(state.top_pages) >= 2:
+            if _unique_top_count(state) >= comment_limit:
+                break
+            if len(state.top_pages) >= max_pages:
                 break
             if state.top_pages:
                 last = state.top_pages[-1].get("payload") or {}
                 if not int(last.get("has_more") or 0):
                     break
             moved = _scroll_comment_panel(page)
-            page.wait_for_timeout(1600)
-            if not moved and len(state.top_pages) < 2:
+            page.wait_for_timeout(1600 if viewer_mode == "anonymous" else 1800)
+            if not moved and len(state.top_pages) < max_pages:
                 continue
 
         top_comments, replies, pages = _extract_comments(
             state,
             include_replies=False,
             reply_limit=0,
+            limit=comment_limit,
         )
         reply_clicks = 0
         if include_replies and top_comments:
@@ -457,12 +537,14 @@ def _collect_one(
                 state,
                 include_replies=True,
                 reply_limit=reply_limit,
+                limit=comment_limit,
             )
 
         detail = extract_video_detail(state.detail or {}) if state.detail else {}
         first_payload = (pages[0].get("payload") if pages else {}) or {}
         if not state.detail and not pages:
             raise CollectionError("页面没有返回视频信息或评论，可能是视频不可访问/链接失效")
+        authenticated = viewer_mode == "authenticated"
         record: dict[str, Any] = {
             "video_id": video_id,
             "url": url,
@@ -480,19 +562,34 @@ def _collect_one(
             "collected_at": now_iso(),
             "collection": {
                 "source": "douyin_public_video_page",
-                "viewer_state": "anonymous_not_logged_in",
-                "comment_limit": ANONYMOUS_COMMENT_LIMIT,
+                "viewer_state": (
+                    "authenticated_local_session"
+                    if authenticated
+                    else "anonymous_not_logged_in"
+                ),
+                "viewer_mode": "authenticated" if authenticated else "anonymous",
+                "comment_limit": int(comment_limit),
+                "collected_top_level": len(top_comments),
                 "pages_observed": len(pages),
                 "page_meta": [_page_meta(item, i) for i, item in enumerate(pages)],
                 "api_endpoint": "/aweme/v1/web/comment/list/",
-                "viewer": "anonymous",
+                "viewer": "authenticated_local_session" if authenticated else "anonymous",
                 "include_replies": bool(include_replies),
                 "reply_limit": int(reply_limit),
                 "reply_pages_observed": len(state.reply_pages),
                 "reply_clicks": reply_clicks,
                 "reply_parse_errors": state.reply_parse_errors,
-                "stop_reason": "anonymous_view_limit_or_has_more_false",
-                "note": "仅采集公开可见评论；用户ID做哈希，不保存昵称、头像和登录信息。",
+                "stop_reason": (
+                    "authenticated_target_limit_or_has_more_false"
+                    if authenticated
+                    else "anonymous_view_limit_or_has_more_false"
+                ),
+                "note": (
+                    "仅以本机保存的登录态只读采集公开可见评论；不执行互动操作，"
+                    "不保存昵称、头像或登录信息。"
+                    if authenticated
+                    else "仅采集公开可见评论；用户ID做哈希，不保存昵称、头像和登录信息。"
+                ),
             },
             "comments": top_comments,
             "replies": replies,
@@ -514,13 +611,43 @@ def collect_videos(
     progress: ProgressCallback | None = None,
     cancel_event=None,
     sleep_seconds: float = 2.0,
+    storage_state: str | Path | None = None,
 ) -> dict[str, Any]:
     include_replies = bool(options.get("include_replies"))
     reply_limit = max(1, min(200, int(options.get("reply_limit") or 30)))
+    viewer_mode = str(options.get("viewer_mode") or "anonymous").strip().lower()
+    if viewer_mode not in {"anonymous", "authenticated"}:
+        raise CollectionError("不支持的访问方式；请使用匿名或本机登录态")
+    authenticated = viewer_mode == "authenticated"
+    session_file: str | None = None
+    if authenticated:
+        if not storage_state:
+            raise LoginRequired(LOGIN_REQUIRED_MESSAGE)
+        session_path = Path(storage_state)
+        if load_storage_state(session_path) is None:
+            raise LoginRequired(
+                "本机登录态文件不存在或没有可用的会话 Cookie，请重新扫码登录。"
+            )
+        try:
+            comment_limit = int(options.get("max_comments") or LOGGED_IN_COMMENT_LIMIT_DEFAULT)
+        except (TypeError, ValueError) as exc:
+            raise CollectionError("本机登录态任务的一级评论上限无效") from exc
+        comment_limit = min(LOGGED_IN_COMMENT_LIMIT_MAX, max(1, comment_limit))
+        session_file = str(session_path)
+    else:
+        comment_limit = ANONYMOUS_COMMENT_LIMIT
     records: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     total = len(video_ids)
-    emit(progress, stage="正在采集视频评论", message=f"准备采集 {total} 个视频", current=0, total=total, comments_collected=0)
+    access_label = "本机登录态（只读）" if authenticated else "匿名公开视图"
+    emit(
+        progress,
+        stage="正在采集视频评论",
+        message=f"准备以{access_label}采集 {total} 个视频",
+        current=0,
+        total=total,
+        comments_collected=0,
+    )
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             channel="msedge",
@@ -544,13 +671,19 @@ def collect_videos(
                         video_id,
                         include_replies=include_replies,
                         reply_limit=reply_limit,
+                        viewer_mode=viewer_mode,
+                        storage_state=session_file,
+                        comment_limit=comment_limit,
                         cancel_event=cancel_event,
                     )
                     records.append(record)
                 except Cancelled:
                     raise
-                except AccessBlocked as exc:
-                    errors.append({"video_id": video_id, "error": _safe_error(exc)})
+                except (AccessBlocked, LoginRequired):
+                    # Captcha/risk-control or an invalid local session must
+                    # stop collection instead of retrying or silently falling
+                    # back to the anonymous view.
+                    raise
                 except Exception as exc:  # noqa: BLE001 - one bad video must not kill the task
                     errors.append({"video_id": video_id, "error": _safe_error(exc)})
                 emit(
@@ -564,8 +697,9 @@ def collect_videos(
                     errors=errors[-8:],
                     comments_collected=sum(len(r.get("comments", [])) + len(r.get("replies", [])) for r in records),
                 )
-                if sleep_seconds and index < total:
-                    time.sleep(max(0.0, sleep_seconds))
+                pause = max(AUTHENTICATED_TASK_DELAY_SECONDS, sleep_seconds) if authenticated else sleep_seconds
+                if pause and index < total:
+                    time.sleep(max(0.0, pause))
         finally:
             browser.close()
     return {"records": records, "errors": errors, "requested": total, "completed": len(records)}

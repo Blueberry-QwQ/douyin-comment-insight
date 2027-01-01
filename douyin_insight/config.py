@@ -39,3 +39,24 @@ def load_dotenv(path: Path | None = None) -> None:
 
 
 load_dotenv()
+
+# Optional local Douyin login. The profile directory must stay outside the
+# project and is never committed, packaged, or copied into task databases.
+LOGIN_PROFILE_DIR = Path(
+    os.environ.get("DOUYIN_PROFILE_DIR", "").strip()
+    or (ROOT.parent / "douyin-login-profile")
+).expanduser()
+LOGIN_ENTRY_URL = (
+    os.environ.get("DOUYIN_LOGIN_ENTRY_URL", "").strip()
+    or "https://www.douyin.com/video/7561330012658928954"
+)
+try:
+    LOGIN_WAIT_SECONDS = int(os.environ.get("DOUYIN_LOGIN_WAIT_SECONDS", "300"))
+except (TypeError, ValueError):
+    LOGIN_WAIT_SECONDS = 300
+LOGIN_WAIT_SECONDS = min(1800, max(30, LOGIN_WAIT_SECONDS))
+
+# Comment caps. Anonymous collection remains fixed at the public view limit.
+LOGGED_IN_COMMENT_LIMIT_DEFAULT = 30
+LOGGED_IN_COMMENT_LIMIT_MAX = 100
+AUTHENTICATED_TASK_DELAY_SECONDS = 3.0
