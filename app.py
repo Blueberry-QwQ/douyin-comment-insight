@@ -9,8 +9,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
+import socket
 import sqlite3
+import subprocess
 import threading
+import time
+import webbrowser
 from collections import OrderedDict
 from contextlib import closing
 from datetime import datetime
@@ -56,6 +61,81 @@ def _is_loopback_address(value: str | None) -> bool:
         return ip_address(address).is_loopback
     except ValueError:
         return False
+
+
+def _dashboard_browser_address(host: str, port: int) -> tuple[str, str]:
+    """Return a browser URL and the address to probe for the local server."""
+    bind_host = (host or "127.0.0.1").strip()
+    if bind_host in {"0.0.0.0", ""}:
+        connect_host = "127.0.0.1"
+    elif bind_host in {"::", "[::]"}:
+        connect_host = "::1"
+    else:
+        connect_host = bind_host
+    display_host = f"[{connect_host}]" if ":" in connect_host and not connect_host.startswith("[") else connect_host
+    return f"http://{display_host}:{int(port)}/", connect_host
+
+
+def _edge_executable() -> str | None:
+    """Locate the installed Microsoft Edge executable for app-window mode."""
+    candidates: list[str] = []
+    configured = os.getenv("DOU_PULSE_EDGE_PATH", "").strip()
+    if configured:
+        candidates.append(configured)
+    on_path = shutil.which("msedge") or shutil.which("microsoft-edge")
+    if on_path:
+        candidates.append(on_path)
+    for env_name in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        base = os.environ.get(env_name)
+        if base:
+            candidates.append(str(Path(base) / "Microsoft" / "Edge" / "Application" / "msedge.exe"))
+    for candidate in candidates:
+        try:
+            if candidate and Path(candidate).is_file():
+                return candidate
+        except OSError:
+            continue
+    return None
+
+
+def _launch_dashboard_window(url: str) -> bool:
+    """Open the dashboard as an Edge app window, falling back to a browser tab."""
+    edge = _edge_executable()
+    if edge:
+        try:
+            subprocess.Popen(
+                [edge, f"--app={url}", "--no-first-run"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                close_fds=True,
+            )
+            return True
+        except OSError:
+            pass
+    try:
+        return bool(webbrowser.open(url))
+    except Exception:  # noqa: BLE001 - a missing browser must not stop the server
+        return False
+
+
+def _open_dashboard_when_ready(host: str, port: int, wait_seconds: float = 20.0) -> bool:
+    """Open the local dashboard as an app-like window once the server is ready.
+
+    This is enabled by start_dashboard.cmd (not by normal imports) so tests and
+    scripted runs never open a window unexpectedly.
+    """
+    url, connect_host = _dashboard_browser_address(host, port)
+    deadline = time.monotonic() + max(1.0, float(wait_seconds))
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((connect_host, int(port)), timeout=0.4):
+                break
+        except OSError:
+            time.sleep(0.25)
+    else:
+        return False
+    return _launch_dashboard_window(url)
 
 
 def _clean_filter(value: str | None) -> str | None:
@@ -779,4 +859,11 @@ app = create_app()
 if __name__ == "__main__":
     host = os.getenv("HOST", "127.0.0.1")
     port = int(os.getenv("PORT", "5000"))
+    if os.getenv("DOU_PULSE_OPEN_WINDOW") == "1":
+        threading.Thread(
+            target=_open_dashboard_when_ready,
+            args=(host, port),
+            name="dou-pulse-open-browser",
+            daemon=True,
+        ).start()
     app.run(host=host, port=port, debug=False, use_reloader=False)
