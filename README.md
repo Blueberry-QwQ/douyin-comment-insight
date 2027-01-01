@@ -30,7 +30,7 @@
 | 正向 / 中性 / 负向 | 258（47.3%）/ 245（44.9%）/ 43（7.9%） |
 | 可见样本最活跃时段 | 18:00–19:00（47 条） |
 | 主要领域 | 健身跟练 106 条、舞蹈艺术 103 条、科技AI 78 条、手工创意 68 条 |
-| 自动化测试 | 49 个 pytest 用例全部通过 |
+| 自动化测试 | 55 个 pytest 用例全部通过 |
 | 批量入库优化 | 546 行：1036.38 ms → 2.40 ms（约 433 倍） |
 | 看板缓存优化 | 领域筛选重复响应：9.93 ms → 0.83 ms（约 12 倍） |
 
@@ -92,7 +92,9 @@
 ### AI 洞察
 
 - 缓存优先：当前展示由 DSH DeepSeek 模型离线生成并写入数据库的洞察；
-- 配置 `.env` 后可点击“重新解读”在线调用 OpenAI 兼容 `/chat/completions`；
+- 本地任务页提供“AI 接口配置”面板，使用者可填写自己的 OpenAI 兼容 API Base、API Key 与模型，无需修改代码；也可以继续用 `.env` 环境变量作为备用；
+- 保存后，主看板点击“重新解读”即可在线调用 `/chat/completions`，后续新建任务 AI 自动优先使用这套配置；
+- API Key 只存本机用户目录，页面不回显，不进入 SQLite、报告、GitHub 或最终压缩包；
 - 结构化 JSON：`headline / summary / key_findings / sentiment_insight / content_insight / recommendations / cautions / quotes`；
 - 引用评论必须来自样本且按 cid 回查；调用失败回退缓存，不阻塞主看板。
 
@@ -151,11 +153,35 @@ curl http://127.0.0.1:5000/api/dashboard
 curl "http://127.0.0.1:5000/api/comments?page=1&page_size=12&sort=latest"
 curl http://127.0.0.1:5000/api/insights
 curl http://127.0.0.1:5000/api/auth/status
+curl http://127.0.0.1:5000/api/ai/config
 ```
 
-`/collect`、`/api/tasks*` 和 `/api/auth/*` 只允许从本机回环地址访问。改变登录状态或清理会话的请求（`POST /api/auth/login`、`/cancel`、`/logout`）还必须带有 `X-DOU-PULSE-LOCAL: 1` 请求头，采集页面会自动添加，以避免被其他网页跨站触发。登录窗口与任务控制请优先使用 `/collect` 页面。
+`/collect`、`/api/tasks*`、`/api/auth/*`、`/api/ai/config*` 和会消耗在线额度的 `/api/insights/generate` 只允许从本机回环地址访问。改变登录状态、AI 配置或清理会话的请求（`POST /api/auth/login`、`/cancel`、`/logout`、`/api/ai/config`、`/clear`、`/test`）还必须带有 `X-DOU-PULSE-LOCAL: 1` 请求头，采集页面会自动添加，以避免被其他网页跨站触发。登录窗口、AI 配置与任务控制请优先使用 `/collect` 页面。
 
-## AI 重新生成配置
+## 配置自己的 AI 接口
+
+### 在界面中填写（推荐，不需要改代码或手写 .env）
+
+1. 启动本地看板，打开 <http://127.0.0.1:5000/collect>；
+2. 点击顶部“AI 接口”，在“AI 接口配置”面板填写：
+   - **API Base**：例如 DeepSeek 的 `https://api.deepseek.com/v1`，也可填完整的 `/chat/completions` 地址；
+   - **模型名称**：例如 `deepseek-chat`，以服务商提供的模型名为准；
+   - **API Key**：你自己的密钥，输入框为密码框，保存后页面不回显；
+3. 点击“保存配置”，再点击“测试连接”。测试会发送一条最小的 `OK` 测试消息；
+4. 回到主看板点击“重新解读”，结果会标注在线模型来源；之后新建任务的 AI 会优先使用这套接口；
+5. 可随时点击“清除界面配置”。如果环境变量里还有配置，会回退到环境变量；否则恢复为 DSH 预生成缓存或本地规则摘要。
+
+密钥以明文 JSON 保存在本机用户目录，Windows 默认位置为：
+
+```text
+%LOCALAPPDATA%\douyin-comment-insight\ai-settings.json
+```
+
+它位于项目目录之外，页面状态接口不会返回 Key，Key 也不会写入 SQLite、任务数据库、报告或提交包。请不要共享该文件；在公共电脑上使用后建议点击“清除界面配置”。可用 `DOUYIN_AI_SETTINGS_FILE` 指向另一个项目外的本机路径，系统会拒绝保存到项目目录内。
+
+> 已缓存的 DSH 洞察不会自动替换，需要点击“重新解读”；新任务完成后会自动尝试在线生成。没有配置或调用失败时，固定看板继续显示缓存，新任务回退到本地规则摘要。公网 GitHub Pages 不包含 AI 配置面板。
+
+### 使用 .env 环境变量（备用）
 
 复制 `.env.example` 为 `.env`，填写 OpenAI 兼容接口：
 
@@ -165,7 +191,7 @@ AI_API_KEY=your-key
 AI_MODEL=your-model
 ```
 
-`app.py` 会读取环境变量，密钥不写入代码、数据库或前端。未配置时，页面仍可展示已缓存的 AI 洞察；点击"重新解读"会返回缓存并显示提示。
+界面保存的配置优先于 `.env`/环境变量。未配置时，页面仍可展示已缓存的 AI 洞察；点击“重新解读”会返回缓存并显示提示。已经保存过界面配置时，可以删除本机 `ai-settings.json` 或在页面点击“清除界面配置”来回退到环境变量。
 
 ## 可选的本地扫码登录
 
@@ -222,6 +248,7 @@ douyin-comment-insight/
 ├─ douyin_insight/                清洗、情感、关键词、AI、数据库模块
 │  ├─ collector.py                匿名/本机登录态任务采集与候选检索
 │  ├─ auth.py                     可选本机扫码登录、状态与专用目录管理
+│  ├─ ai_settings.py              本机用户目录中的 AI 接口配置与密钥保护
 │  ├─ tasks.py                    任务队列、状态、取消与批次索引
 │  ├─ domain_pool.py              领域种子与公开相关推荐候选池
 │  ├─ task_analysis.py            单任务 SQLite 构建
@@ -245,7 +272,7 @@ douyin-comment-insight/
 
 ## 验证
 
-- `pytest -q tests`：49 passed。
+- `pytest -q tests`：55 passed。
 - 本地 Flask 与公网静态页面均用真实浏览器检查过：首屏 4 个 KPI、6 个图表、57 张视频卡片；领域筛选、评论搜索、负向筛选和分页正常。
 - 公网静态资源使用提交版本固定，避免 CDN 缓存到新旧混杂的文件。
 

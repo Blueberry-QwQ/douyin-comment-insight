@@ -30,6 +30,24 @@
     saved_at: null,
     limits: { anonymous: 10, authenticated_default: 30, authenticated_max: 100 },
   };
+  const DEFAULT_AI = {
+    configured: false,
+    source: "none",
+    base: "",
+    model: "",
+    key_set: false,
+    local_configured: false,
+    local_base: "",
+    local_model: "",
+    local_key_set: false,
+    local_saved_at: null,
+    env_configured: false,
+    env_base: "",
+    env_model: "",
+    settings_file: "",
+    settings_file_safe: true,
+    settings_error: null,
+  };
   const STATUS_LABELS = {
     queued: "排队中",
     discovering: "检索候选",
@@ -117,6 +135,12 @@
       const auth = ref({ ...DEFAULT_AUTH, limits: { ...DEFAULT_AUTH.limits } });
       const authError = ref("");
       const authBusy = ref(false);
+      const ai = ref({ ...DEFAULT_AI });
+      const aiForm = reactive({ base: "", model: "", api_key: "" });
+      const aiError = ref("");
+      const aiBusy = ref(false);
+      const aiOperation = ref("");
+      const aiTestMessage = ref("");
       let pollTimer = null;
       let polling = false;
       let authPollTimer = null;
@@ -139,6 +163,50 @@
       });
       const loginButtonLabel = computed(() => {
         return ["failed", "invalid", "cancelled"].includes(auth.value.state) ? "重新打开登录窗口" : "打开登录窗口";
+      });
+      const aiDirty = computed(() => {
+        const current = ai.value;
+        const savedBase = current.local_configured ? current.local_base : "";
+        const savedModel = current.local_configured ? current.local_model : "";
+        return aiForm.base !== savedBase || aiForm.model !== savedModel || Boolean(aiForm.api_key.trim());
+      });
+      const aiSaveDisabled = computed(() => {
+        return (
+          aiBusy.value ||
+          !aiForm.base.trim() ||
+          !aiForm.model.trim() ||
+          (!ai.value.local_key_set && !aiForm.api_key.trim())
+        );
+      });
+      const aiTestDisabled = computed(() => aiBusy.value || !ai.value.configured || aiDirty.value);
+      const aiLabel = computed(() => {
+        if (!ai.value.settings_file_safe) return "配置文件路径不安全";
+        if (ai.value.source === "local") return "界面配置已生效";
+        if (ai.value.source === "environment") return "环境变量配置";
+        return "未配置在线 AI";
+      });
+      const aiBadgeClass = computed(() => {
+        if (!ai.value.settings_file_safe) return "failed";
+        if (ai.value.source === "local") return "completed";
+        if (ai.value.source === "environment") return "candidate_ready";
+        return "";
+      });
+      const aiMessage = computed(() => {
+        if (!ai.value.settings_file_safe) {
+          return ai.value.settings_error || "AI 配置文件路径不安全，请检查 DOUYIN_AI_SETTINGS_FILE。";
+        }
+        if (ai.value.source === "local") {
+          return `当前生效：界面保存的配置，模型：${ai.value.model}。`;
+        }
+        if (ai.value.source === "environment") {
+          return `当前生效：环境变量/.env 配置，模型：${ai.value.model}。保存界面配置后将优先使用界面里的设置。`;
+        }
+        return "尚未配置在线 AI。固定看板仍显示 DSH 预生成缓存；新任务使用本地规则摘要。";
+      });
+      const aiKeyPlaceholder = computed(() => {
+        if (ai.value.local_key_set) return "已保存；留空保持不变";
+        if (ai.value.env_configured) return "输入新的 API Key 以覆盖环境配置";
+        return "请输入 API Key";
       });
       const currentInput = computed({
         get: () => form.inputs[form.mode] || "",
@@ -316,6 +384,100 @@
           await loadAuth(true);
         } finally {
           authBusy.value = false;
+        }
+      }
+
+      function applyAiStatus(next) {
+        ai.value = { ...DEFAULT_AI, ...(ai.value || {}), ...(next || {}) };
+        aiForm.base = ai.value.local_configured ? ai.value.local_base || "" : "";
+        aiForm.model = ai.value.local_configured ? ai.value.local_model || "" : "";
+        aiForm.api_key = "";
+      }
+
+      async function loadAi(silent = false) {
+        try {
+          const data = await api("/api/ai/config");
+          applyAiStatus(data.ai);
+          if (!silent) aiError.value = "";
+        } catch (err) {
+          if (!silent) aiError.value = `读取 AI 接口配置失败：${err.message}`;
+        }
+      }
+
+      async function saveAi() {
+        aiError.value = "";
+        aiTestMessage.value = "";
+        const base = aiForm.base.trim();
+        const model = aiForm.model.trim();
+        const apiKey = aiForm.api_key.trim();
+        if (!base || !model) {
+          aiError.value = "请填写 API Base 和模型名称。";
+          return;
+        }
+        if (!ai.value.local_key_set && !apiKey) {
+          aiError.value = "请填写 API Key。";
+          return;
+        }
+        aiBusy.value = true;
+        aiOperation.value = "save";
+        try {
+          const data = await api("/api/ai/config", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...AUTH_HEADERS },
+            body: JSON.stringify({ base, model, api_key: apiKey }),
+          });
+          applyAiStatus(data.ai);
+          aiTestMessage.value = "AI 接口配置已保存。现在可以点击“测试连接”，或回到看板点击“重新解读”。";
+        } catch (err) {
+          aiError.value = err.message || "保存 AI 接口配置失败";
+        } finally {
+          aiBusy.value = false;
+          aiOperation.value = "";
+        }
+      }
+
+      async function testAi() {
+        if (aiTestDisabled.value) {
+          aiError.value = aiDirty.value ? "请先保存当前修改，再测试连接。" : "请先配置并保存在线 AI 接口。";
+          return;
+        }
+        aiError.value = "";
+        aiTestMessage.value = "";
+        aiBusy.value = true;
+        aiOperation.value = "test";
+        try {
+          const data = await api("/api/ai/config/test", {
+            method: "POST",
+            headers: AUTH_HEADERS,
+          });
+          const reply = data.reply ? ` 模型回复：${data.reply}` : "";
+          aiTestMessage.value = `${data.message}${reply}`;
+        } catch (err) {
+          aiError.value = err.message || "AI 连接测试失败";
+        } finally {
+          aiBusy.value = false;
+          aiOperation.value = "";
+        }
+      }
+
+      async function clearAi() {
+        if (!window.confirm("确定清除界面保存的 AI 接口配置吗？环境变量/.env 配置不会被删除。")) return;
+        aiError.value = "";
+        aiTestMessage.value = "";
+        aiBusy.value = true;
+        aiOperation.value = "clear";
+        try {
+          const data = await api("/api/ai/config/clear", {
+            method: "POST",
+            headers: AUTH_HEADERS,
+          });
+          applyAiStatus(data.ai);
+          aiTestMessage.value = "界面保存的 AI 接口配置已清除。";
+        } catch (err) {
+          aiError.value = err.message || "清除 AI 接口配置失败";
+        } finally {
+          aiBusy.value = false;
+          aiOperation.value = "";
         }
       }
 
@@ -532,7 +694,7 @@
       }
 
       onMounted(async () => {
-        await Promise.all([loadTasks(), loadCategories(), loadAuth(true)]);
+        await Promise.all([loadTasks(), loadCategories(), loadAuth(true), loadAi(true)]);
         if (tasks.value.length) {
           const preferred = tasks.value.find((item) => isActiveStatus(item.status) || item.status === "candidate_ready") || tasks.value[0];
           await loadTask(preferred.task_id);
@@ -558,6 +720,12 @@
         auth,
         authError,
         authBusy,
+        ai,
+        aiForm,
+        aiError,
+        aiBusy,
+        aiOperation,
+        aiTestMessage,
         modeOptions,
         maxVideos,
         activeMode,
@@ -568,6 +736,13 @@
         authLabel,
         authBadgeClass,
         loginButtonLabel,
+        aiDirty,
+        aiSaveDisabled,
+        aiTestDisabled,
+        aiLabel,
+        aiBadgeClass,
+        aiMessage,
+        aiKeyPlaceholder,
         statusLabel,
         modeLabel,
         originLabel,
@@ -588,6 +763,10 @@
         startLogin,
         cancelLogin,
         logoutAuth,
+        loadAi,
+        saveAi,
+        testAi,
+        clearAi,
       };
     },
   }).mount("#app");

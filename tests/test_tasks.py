@@ -122,6 +122,7 @@ def task_app(tmp_path, monkeypatch):
     monkeypatch.delenv("AI_API_BASE", raising=False)
     monkeypatch.delenv("AI_API_KEY", raising=False)
     monkeypatch.delenv("AI_MODEL", raising=False)
+    monkeypatch.setenv("DOUYIN_AI_SETTINGS_FILE", str(tmp_path / "ai-settings.json"))
     project_dir = tmp_path / "project"
     project_dir.mkdir()
     auth_manager = DouyinAuthManager(

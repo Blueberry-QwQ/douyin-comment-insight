@@ -31,6 +31,7 @@
     <nav class="topnav" aria-label="页面导航">
       <a href="/">返回看板</a>
       <a class="nav-chip nav-link-chip" href="/collect"><i></i>采集任务</a>
+      <a href="#ai-settings">AI 接口</a>
       <a href="https://github.com/Blueberry-QwQ/douyin-comment-insight" target="_blank" rel="noopener">GitHub 源码</a>
     </nav>
   </header>
@@ -78,6 +79,53 @@
         <p class="form-error" v-if="authError">{{ authError }}</p>
         <p class="auth-path">专用目录（项目外）：<code>{{ auth.profile_dir || '加载中…' }}</code></p>
         <p class="auth-fine">只保留 douyin.com 的会话 Cookie；浏览器临时配置、其他站点 Cookie、localStorage、账号昵称、头像和主页均不保存。会话只在本机使用，请勿复制或分享该目录。</p>
+      </div>
+    </section>
+
+    <section class="panel auth-panel ai-panel" id="ai-settings" aria-labelledby="ai-title">
+      <div class="auth-intro">
+        <div class="eyebrow">OPTIONAL AI PROVIDER</div>
+        <h2 id="ai-title">AI 接口配置</h2>
+        <p>在这里填写你自己的 OpenAI 兼容 API，不需要修改代码或手写 .env。保存后，主看板的“重新解读”和新任务的 AI 解读会优先使用这套配置。</p>
+        <p class="ai-intro-note">不填写也能继续使用项目：固定看板显示 DSH 预生成内容，新任务使用本地规则摘要。已有缓存不会自动替换，需要在看板点击“重新解读”。</p>
+      </div>
+      <div class="auth-body">
+        <div class="auth-status-row">
+          <span class="status-chip auth-chip" :class="aiBadgeClass">{{ aiLabel }}</span>
+          <span class="auth-saved-at" v-if="ai.local_saved_at">界面配置保存于 {{ formatDateTime(ai.local_saved_at) }}</span>
+        </div>
+        <p class="auth-message" :class="{ error: !ai.settings_file_safe }">{{ aiMessage }}</p>
+        <div class="ai-form">
+          <label class="field field-wide">
+            <span>API Base</span>
+            <input v-model.trim="aiForm.base" type="text" placeholder="https://api.deepseek.com/v1" autocomplete="off" spellcheck="false" :disabled="aiBusy">
+          </label>
+          <label class="field">
+            <span>模型名称</span>
+            <input v-model.trim="aiForm.model" type="text" placeholder="例如 deepseek-chat" autocomplete="off" spellcheck="false" :disabled="aiBusy">
+          </label>
+          <label class="field">
+            <span>API Key</span>
+            <input v-model="aiForm.api_key" type="password" :placeholder="aiKeyPlaceholder" autocomplete="new-password" spellcheck="false" :disabled="aiBusy">
+          </label>
+        </div>
+        <p class="field-hint ai-hint">API Base 可填到 <code>/v1</code> 或完整的 <code>/chat/completions</code>；模型名以服务商为准。保存后可用“测试连接”验证；修改表单后需先保存再测试。</p>
+        <div class="auth-actions">
+          <button class="run-btn auth-primary" @click="saveAi" :disabled="aiBusy || aiSaveDisabled">
+            {{ aiBusy && aiOperation === 'save' ? '保存中…' : '保存配置' }}
+          </button>
+          <button class="secondary-btn" @click="testAi" :disabled="aiTestDisabled">
+            {{ aiBusy && aiOperation === 'test' ? '测试中…' : '测试连接' }}
+          </button>
+          <button class="secondary-btn" v-if="ai.local_configured" @click="clearAi" :disabled="aiBusy">
+            {{ aiBusy && aiOperation === 'clear' ? '清除中…' : '清除界面配置' }}
+          </button>
+          <button class="secondary-btn" @click="loadAi()" :disabled="aiBusy">刷新状态</button>
+        </div>
+        <p class="form-error" v-if="aiError">{{ aiError }}</p>
+        <p class="ai-test-ok" v-if="aiTestMessage && !aiError">{{ aiTestMessage }}</p>
+        <p class="auth-path">本机配置文件：<code>{{ ai.settings_file || '读取中…' }}</code></p>
+        <p class="auth-fine">Key 只保存在项目目录外的本机用户目录，页面不会回显，不写入 SQLite、报告、公开仓库或 Git。界面保存优先于环境变量/.env；“清除界面配置”不会删除环境变量。</p>
       </div>
     </section>
 

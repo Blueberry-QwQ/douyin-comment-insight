@@ -267,7 +267,7 @@ def generate_task_insight(
     payload: dict[str, Any] | None = None
     source = "rule_fallback"
     model = "local-rule-v1"
-    notice = "未配置在线模型，当前使用本地规则摘要。"
+    notice = "尚未配置在线 AI（可在本地任务页填写自己的 API）；当前使用本地规则摘要。"
 
     # For explicit regenerate attempts or the initial configured online run,
     # try the online model first. Any failure falls back deterministically.
@@ -285,7 +285,7 @@ def generate_task_insight(
         except Exception as exc:  # noqa: BLE001 - a provider error must not break the dashboard
             notice = f"在线模型调用失败（{type(exc).__name__}），已使用本地规则摘要。"
     elif should_try_online and not ai_is_configured():
-        notice = "未配置在线模型，已使用本地规则摘要。"
+        notice = "尚未配置在线 AI（可在本地任务页填写自己的 API），已使用本地规则摘要。"
 
     if payload is None:
         payload = _rule_payload(stats, samples, label)

@@ -1,12 +1,28 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
 from app import create_app
 from douyin_insight.config import DB_PATH
+
+
+@pytest.fixture(scope="module", autouse=True)
+def isolated_ai_settings(tmp_path_factory):
+    previous = os.environ.get("DOUYIN_AI_SETTINGS_FILE")
+    os.environ["DOUYIN_AI_SETTINGS_FILE"] = str(
+        tmp_path_factory.mktemp("ai-settings") / "ai-settings.json"
+    )
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("DOUYIN_AI_SETTINGS_FILE", None)
+        else:
+            os.environ["DOUYIN_AI_SETTINGS_FILE"] = previous
 
 
 @pytest.fixture(scope="module")
@@ -136,4 +152,3 @@ def test_meta_and_404(client):
     response = client.get("/api/not-a-real-route")
     assert response.status_code == 404
     assert response.get_json()["error"]
-

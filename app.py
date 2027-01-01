@@ -27,10 +27,19 @@ from flask import Flask, abort, jsonify, request, send_from_directory
 
 from douyin_insight.ai import (
     AIUnavailable,
+    ai_config,
+    ai_is_configured,
+    call_llm,
     generate_insight,
     load_insight,
     resolve_scope,
     scope_from_filters,
+)
+from douyin_insight.ai_settings import (
+    AISettingsError,
+    ai_settings_status,
+    clear_ai_settings,
+    save_ai_settings,
 )
 from douyin_insight.auth import AuthError, AuthStateError, DouyinAuthManager
 from douyin_insight.config import DB_PATH, STATIC_DIR, TASK_DIR
@@ -526,23 +535,30 @@ def create_app(
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    def ai_payload():
+        response = jsonify({"ai": ai_settings_status()})
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     # ------------------------------------------------------------ local guard
     @app.before_request
     def local_management_guard():
         path = request.path.rstrip("/") or "/"
         managed = (
             path == "/collect"
+            or path == "/api/insights/generate"
             or path.startswith("/api/auth")
+            or path.startswith("/api/ai/config")
             or path.startswith("/api/tasks")
         )
         if managed and not _is_loopback_address(request.remote_addr):
-            return jsonify({"error": "采集任务与登录管理仅允许在本机访问。"}), 403
+            return jsonify({"error": "采集任务、登录与 AI 管理仅允许在本机访问。"}), 403
         if (
             request.method != "GET"
-            and path.startswith("/api/auth/")
+            and (path.startswith("/api/auth/") or path.startswith("/api/ai/config"))
             and request.headers.get("X-DOU-PULSE-LOCAL") != "1"
         ):
-            return jsonify({"error": "登录管理请求必须由本机采集页面发起。"}), 403
+            return jsonify({"error": "登录与 AI 管理请求必须由本机采集页面发起。"}), 403
         return None
 
     # ------------------------------------------------------------------ pages
@@ -566,8 +582,50 @@ def create_app(
                 "mode": "local",
                 "custom_tasks": True,
                 "login_mode": True,
+                "ai_ui_config": True,
             }
         )
+
+    # ------------------------------------------------------------- AI config
+    @app.get("/api/ai/config")
+    def ai_config_get_api():
+        return ai_payload()
+
+    @app.post("/api/ai/config")
+    def ai_config_save_api():
+        payload = request.get_json(silent=True)
+        save_ai_settings(payload)
+        return ai_payload()
+
+    @app.post("/api/ai/config/clear")
+    def ai_config_clear_api():
+        clear_ai_settings()
+        return ai_payload()
+
+    @app.post("/api/ai/config/test")
+    def ai_config_test_api():
+        if not ai_is_configured():
+            raise AISettingsError(
+                "尚未配置在线 AI，请先填写并保存 API Base、API Key 和模型。"
+            )
+        config = ai_config()
+        try:
+            reply = call_llm(
+                "你是一个 API 连接测试助手。请严格按用户要求回复，不要补充其他内容。",
+                "请只回复两个字母：OK",
+            )
+        except AIUnavailable as exc:
+            raise AISettingsError(f"AI 连接测试失败：{exc}") from exc
+        response = jsonify(
+            {
+                "ok": True,
+                "model": config.get("model") or "",
+                "reply": str(reply or "")[:200],
+                "message": "连接成功，在线模型已经响应。",
+            }
+        )
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     # ---------------------------------------------------------- local login
     @app.get("/api/auth/status")
@@ -780,6 +838,8 @@ def create_app(
     @app.post("/api/insights/generate")
     def insights_generate_api():
         require_db()
+        if not request.is_json:
+            return jsonify({"error": "请求体必须是 JSON。"}), 415
         body = request.get_json(silent=True) or {}
         task_id = task_id_from(body)
         if task_id:
@@ -836,6 +896,10 @@ def create_app(
 
     @app.errorhandler(AuthError)
     def auth_error(err):
+        return jsonify({"error": str(err)}), 400
+
+    @app.errorhandler(AISettingsError)
+    def ai_settings_error(err):
         return jsonify({"error": str(err)}), 400
 
     @app.errorhandler(404)

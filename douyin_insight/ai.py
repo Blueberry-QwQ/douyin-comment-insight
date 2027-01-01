@@ -1,15 +1,14 @@
 """AI 洞察模块。
 
 缓存优先、在线模型可选：
-- 演示环境未配置大模型密钥时，返回由 DSH 模型离线生成并缓存的洞察；
-- 配置 AI_API_BASE / AI_API_KEY / AI_MODEL 后，可在页面上点击“重新解读”，
-  由后端调用 OpenAI 兼容的 /chat/completions 接口重新生成。
+- 未配置在线模型时，返回由 DSH 模型离线生成并缓存的洞察；
+- 在本地任务页填写 OpenAI 兼容接口后，可在看板点击“重新解读”，
+  由后端调用 /chat/completions 重新生成；.env 环境变量作为兜底。
 """
 
 from __future__ import annotations
 
 import json
-import os
 import re
 import sqlite3
 from collections import Counter
@@ -19,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from .ai_settings import active_ai_config
 from .config import DB_PATH
 from .database import connect
 from .text_clean import is_meaningful
@@ -36,11 +36,7 @@ def now_iso() -> str:
 
 
 def ai_config() -> dict[str, str]:
-    return {
-        "base": os.getenv("AI_API_BASE", "").strip(),
-        "key": os.getenv("AI_API_KEY", "").strip(),
-        "model": os.getenv("AI_MODEL", "").strip(),
-    }
+    return active_ai_config()
 
 
 def ai_is_configured() -> bool:
@@ -261,7 +257,9 @@ def _normalise_payload(payload: dict[str, Any], samples: list[dict[str, Any]]) -
 def call_llm(system: str, user: str) -> str:
     cfg = ai_config()
     if not (cfg["base"] and cfg["key"] and cfg["model"]):
-        raise AIUnavailable("未配置 AI_API_BASE / AI_API_KEY / AI_MODEL")
+        raise AIUnavailable(
+            "尚未配置在线 AI，请在本地任务页的“AI 接口配置”填写 API Base、API Key 和模型"
+        )
     base = cfg["base"].rstrip("/")
     url = base if base.endswith("/chat/completions") else base + "/chat/completions"
     try:
@@ -296,7 +294,9 @@ def generate_insight(
 ) -> dict[str, Any]:
     """调用在线模型生成并写入 ai_insights；失败时抛出 AIUnavailable。"""
     if not ai_is_configured():
-        raise AIUnavailable("未配置在线模型，当前展示预生成的 AI 洞察缓存")
+        raise AIUnavailable(
+            "尚未配置在线 AI，当前展示预生成的 AI 洞察缓存；请在本地任务页配置自己的 API"
+        )
     stats, samples, _ = _scope_stats(connection, scope)
     system, user = _prompt(stats, samples, scope_label(connection, scope))
     content = call_llm(system, user)

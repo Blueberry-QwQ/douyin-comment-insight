@@ -15,6 +15,9 @@ data/raw/
 .playwright/
 .tmp_bench/
 
+# Local user-provided AI API settings (the default path is outside the project)
+ai-settings*.json
+
 # Temporary exports
 data/exports/_tmp/
 data/ai_context.json
