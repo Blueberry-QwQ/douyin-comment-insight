@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="DOU PULSE 本地自定义采集任务：指定视频、视频列表、博主系列或领域候选，采集公开评论并进行分析。">
+  <title>自定义采集任务 · DOU PULSE</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/css/style.css">
+  <link rel="stylesheet" href="/static/collect/collect.css">
+  <script src="/static/vendor/vue.global.prod.js"></script>
+</head>
+<body>
+<div id="app" v-cloak>
+  <div class="ambient ambient-a"></div>
+  <div class="ambient ambient-b"></div>
+  <div class="ambient ambient-c"></div>
+
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="返回看板">
+      <span class="brand-mark">
+        <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M3 12.4h3.2l1.6-5 3.4 9.2 2.1-6.1 1.3 1.9H21" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </span>
+      <span class="brand-copy">
+        <strong>DOU · PULSE</strong>
+        <em>自定义采集任务</em>
+      </span>
+    </a>
+    <nav class="topnav" aria-label="页面导航">
+      <a href="/">返回看板</a>
+      <a class="nav-chip nav-link-chip" href="/collect"><i></i>采集任务</a>
+      <a href="https://github.com/Blueberry-QwQ/douyin-comment-insight" target="_blank" rel="noopener">GitHub 源码</a>
+    </nav>
+  </header>
+
+  <main class="shell collect-shell">
+    <section class="collect-hero">
+      <div>
+        <div class="hero-kicker">CUSTOM COLLECTION · LOCAL ONLY</div>
+        <h1>把指定视频，<span class="grad-text">拆成评论样本</span>。</h1>
+        <p>输入一个视频、一组视频、一个博主主页或一个领域，系统在本机后台检索候选、采集公开评论，并用同一套分析流程生成任务专属看板。</p>
+      </div>
+      <aside class="panel safety-card">
+        <div class="eyebrow">COLLECTION BOUNDARY</div>
+        <h3>当前为匿名公开采集</h3>
+        <ul>
+          <li>不登录、不读取账号 Cookie，不绕过验证码或登录墙。</li>
+          <li>每个视频最多约 10 条一级评论；遇到平台限制即停止。</li>
+          <li>可选楼中楼回复，默认关闭；所有任务数据只保存在本机。</li>
+          <li>抖音搜索页当前可能触发验证码；领域候选来自领域种子及其公开相关推荐，并非全平台榜单。</li>
+        </ul>
+      </aside>
+    </section>
+
+    <div class="collect-grid">
+      <section class="panel task-builder">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow">NEW TASK</div>
+            <h2>自定义采集</h2>
+            <p class="panel-desc">候选确认后再开始采集；原 57 个视频的基础样本不会被覆盖。</p>
+          </div>
+        </div>
+
+        <div class="mode-tabs" role="tablist" aria-label="采集模式">
+          <button v-for="item in modeOptions" :key="item.key" class="mode-tab" :class="{ active: form.mode === item.key }" @click="setMode(item.key)">
+            <b>{{ item.title }}</b>
+            <span>{{ item.short }}</span>
+          </button>
+        </div>
+
+        <div class="form-block">
+          <label class="field-label" for="task-input">{{ activeMode.inputLabel }}</label>
+          <textarea v-if="form.mode === 'links'" id="task-input" v-model="form.inputs.links" rows="5" :placeholder="activeMode.placeholder"></textarea>
+          <input v-else id="task-input" v-model="form.inputs[form.mode]" type="text" :list="form.mode === 'domain' ? 'domain-options' : undefined" :placeholder="activeMode.placeholder">
+          <datalist id="domain-options">
+            <option v-for="category in categories" :key="category" :value="category"></option>
+          </datalist>
+          <p class="field-hint">{{ activeMode.hint }}</p>
+        </div>
+
+        <div class="option-grid">
+          <label class="field">
+            <span>分组标签（可选）</span>
+            <input v-model="form.label" type="text" maxlength="40" placeholder="例如：科技AI / 测试样本">
+          </label>
+          <label class="field" v-if="form.mode === 'author'">
+            <span>候选排序</span>
+            <select v-model="form.author_sort">
+              <option value="likes">点赞数优先</option>
+              <option value="latest">发布时间最新</option>
+            </select>
+          </label>
+          <label class="field" v-if="needsDiscovery">
+            <span>候选数量上限</span>
+            <input v-model.number="form.candidate_limit" type="number" min="1" max="60">
+          </label>
+          <label class="field">
+            <span>全局最低点赞数</span>
+            <input v-model="form.min_likes" type="number" min="0" placeholder="不限制">
+          </label>
+          <label class="field">
+            <span>每视频高赞 Top N</span>
+            <input v-model="form.top_per_video" type="number" min="1" max="200" placeholder="不限制">
+          </label>
+        </div>
+
+        <label class="check-row">
+          <input v-model="form.include_replies" type="checkbox">
+          <span>
+            <b>同时采集楼中楼回复</b>
+            <em>默认关闭。开启后会尝试展开页面中公开可见的回复；匿名环境可能只返回部分内容。</em>
+          </span>
+        </label>
+        <div class="reply-limit" v-if="form.include_replies">
+          <label class="field">
+            <span>每个视频最多保留多少条楼中楼回复</span>
+            <input v-model.number="form.reply_limit" type="number" min="1" max="200">
+          </label>
+        </div>
+
+        <p class="form-error" v-if="formError">{{ formError }}</p>
+        <button class="run-btn" @click="submitTask" :disabled="submitting || !currentInput.trim()">
+          <span v-if="submitting" class="mini-spinner"></span>
+          {{ submitting ? '正在创建任务…' : activeMode.action }}
+        </button>
+        <p class="field-hint bottom-hint">高赞 Top N 与最低点赞门槛作用于已采集评论；不会改变匿名采集上限。任务数据保存在 data/tasks/，不会提交到 GitHub。</p>
+      </section>
+
+      <aside class="panel task-stage">
+        <template v-if="task">
+          <div class="stage-head">
+            <div>
+              <div class="eyebrow">TASK {{ task.task_id }}</div>
+              <h2>{{ task.title }}</h2>
+            </div>
+            <span class="status-chip" :class="task.status">{{ statusLabel(task.status) }}</span>
+          </div>
+          <p class="form-error" v-if="formError">{{ formError }}</p>
+
+          <div class="progress-block">
+            <div class="progress-text">
+              <span>{{ task.stage || '等待中' }}</span>
+              <b>{{ progressPercent }}%</b>
+            </div>
+            <div class="progress-track"><i :style="{ width: progressPercent + '%' }"></i></div>
+            <p>{{ task.progress?.message || '正在处理任务' }}</p>
+            <div class="progress-meta">
+              <span>视频 {{ task.video_count || 0 }}</span>
+              <span>评论 {{ task.comment_count || 0 }}</span>
+              <span v-if="task.progress?.comments_collected !== undefined">已抓取 {{ task.progress.comments_collected }} 条</span>
+            </div>
+          </div>
+
+          <div class="notice-box" v-if="task.progress?.warnings?.length">
+            <b>说明</b>
+            <p v-for="(warning, index) in task.progress.warnings" :key="index">{{ warning }}</p>
+          </div>
+
+          <div class="action-row" v-if="isActiveStatus(task.status)">
+            <button class="secondary-btn" @click="cancelTask" :disabled="cancelling">{{ task.status === 'cancelling' ? '正在取消…' : '取消任务' }}</button>
+          </div>
+
+          <div class="candidate-area" v-if="task.status === 'candidate_ready'">
+            <div class="candidate-tools">
+              <div>
+                <b>候选视频</b>
+                <span>已选 {{ selectedIds.length }} / {{ maxVideos }}</span>
+              </div>
+              <div class="quick-select">
+                <input v-model.number="quickCount" type="number" min="1" :max="maxVideos" aria-label="快速选择数量">
+                <button class="mini-btn" @click="selectTopLikes">按点赞选前 N</button>
+                <button class="mini-btn light" @click="clearSelection">清空</button>
+                <button class="mini-btn light" @click="cancelTask" :disabled="cancelling">放弃</button>
+              </div>
+            </div>
+            <p class="candidate-hint">请手动确认候选；高赞排序只针对当前候选池。若领域不符合预期，可改用“视频列表”粘贴准确链接。</p>
+            <div class="candidate-list">
+              <label class="candidate-item" v-for="item in task.candidates" :key="item.video_id" :class="{ selected: selectedIds.includes(item.video_id) }">
+                <input type="checkbox" v-model="selectedIds" :value="item.video_id" :disabled="!selectedIds.includes(item.video_id) && selectedIds.length >= maxVideos">
+                <span class="candidate-body">
+                  <b :title="item.title">{{ item.title || '（无标题）' }}</b>
+                  <small>@{{ item.author || '未知作者' }} · {{ formatNumber(item.like_count) }} 赞 · {{ formatNumber(item.comment_count) }} 条评论</small>
+                  <small>{{ originLabel(item.origin) }} · {{ formatDate(item.publish_time) }}</small>
+                </span>
+              </label>
+            </div>
+            <button class="run-btn start-btn" @click="startSelected" :disabled="starting || !selectedIds.length">
+              <span v-if="starting" class="mini-spinner"></span>
+              {{ starting ? '正在提交…' : '开始采集选中的 ' + selectedIds.length + ' 个视频' }}
+            </button>
+          </div>
+
+          <div class="done-card" v-if="task.status === 'completed'">
+            <div class="done-mark">✓</div>
+            <div>
+              <b>任务已完成</b>
+              <p>已生成独立分析数据：{{ task.video_count }} 个视频，{{ task.comment_count }} 条评论/回复样本。</p>
+            </div>
+            <a class="run-btn done-link" :href="task.dashboard_url">打开任务专属看板 →</a>
+          </div>
+
+          <div class="error-card" v-if="task.error && task.status !== 'cancelled'">
+            <b>{{ task.status === 'failed' ? '任务失败' : '任务提示' }}</b>
+            <p>{{ task.error }}</p>
+          </div>
+
+          <div class="error-card cancelled" v-if="task.status === 'cancelled'">
+            <b>任务已取消</b>
+            <p>已抓取但尚未完成的数据不会作为任务结果保留。</p>
+          </div>
+
+          <div class="task-errors" v-if="task.progress?.errors?.length">
+            <b>部分视频失败</b>
+            <p v-for="item in task.progress.errors" :key="item.video_id">{{ item.video_id }}：{{ item.error }}</p>
+          </div>
+        </template>
+        <div v-else class="stage-empty">
+          <div class="radar-mini">◎</div>
+          <b>还没有选中任务</b>
+          <p>从左侧创建任务，或在下方点击一条历史任务查看进度。</p>
+        </div>
+      </aside>
+    </div>
+
+    <section class="panel history-panel">
+      <div class="panel-head">
+        <div>
+          <div class="eyebrow">TASK HISTORY</div>
+          <h2>最近任务</h2>
+        </div>
+        <button class="link-btn" @click="loadTasks">刷新列表</button>
+      </div>
+      <div class="task-list" v-if="tasks.length">
+        <button class="task-row" v-for="item in tasks" :key="item.task_id" @click="loadTask(item.task_id)">
+          <span class="task-row-main">
+            <b>{{ item.title }}</b>
+            <small>{{ formatDateTime(item.created_at) }} · {{ modeLabel(item.mode) }}</small>
+          </span>
+          <span class="status-chip small" :class="item.status">{{ statusLabel(item.status) }}</span>
+          <span class="task-row-counts">{{ item.video_count || 0 }} 视频 / {{ item.comment_count || 0 }} 评论</span>
+        </button>
+      </div>
+      <div class="empty-history" v-else>还没有任务。选择一种模式，创建第一条采集任务。</div>
+    </section>
+  </main>
+</div>
+<script src="/static/collect/collect.js"></script>
+</body>
+</html>

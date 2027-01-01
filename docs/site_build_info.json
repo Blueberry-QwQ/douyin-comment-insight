@@ -1,9 +1,9 @@
 {
-  "generated_at": "2026-12-31T23:00:39+08:00",
+  "generated_at": "2027-01-01T15:35:47+08:00",
   "videos": 57,
   "comments": 546,
   "dashboards": 67,
   "insights": 10,
-  "static_bundle_bytes": 1040127,
+  "static_bundle_bytes": 1043677,
   "source": "data/douyin_insight.db"
 }

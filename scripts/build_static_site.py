@@ -105,6 +105,7 @@ def build(base_href: str | None = None) -> dict:
     (OUT_DIR / "data" / "static_bundle.js").write_text(
         "window.__DOUYIN_STATIC_BUNDLE__ = " + bundle_text + ";\n",
         encoding="utf-8",
+        newline="\n",
     )
     html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     html = html.replace('href="/static/', 'href="static/').replace('src="/static/', 'src="static/')
@@ -119,8 +120,8 @@ def build(base_href: str | None = None) -> dict:
     if script_line not in html:
         raise SystemExit("cannot find app.js script line in static/index.html")
     html = html.replace(script_line, replacement)
-    (OUT_DIR / "index.html").write_text(html, encoding="utf-8")
-    (OUT_DIR / ".nojekyll").write_text("", encoding="utf-8")
+    (OUT_DIR / "index.html").write_text(html, encoding="utf-8", newline="\n")
+    (OUT_DIR / ".nojekyll").write_text("", encoding="utf-8", newline="\n")
     (OUT_DIR / "site_build_info.json").write_text(
         json.dumps(
             {
@@ -136,6 +137,7 @@ def build(base_href: str | None = None) -> dict:
             indent=2,
         ),
         encoding="utf-8",
+        newline="\n",
     )
     return {
         "out_dir": str(OUT_DIR),

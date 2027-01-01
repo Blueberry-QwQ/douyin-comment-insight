@@ -68,6 +68,17 @@
       const toast = ref("");
       let toastTimer = null;
 
+      const isDynamic = typeof window.__DOUYIN_STATIC_BUNDLE__ === "undefined";
+      const initialParams = new URLSearchParams(window.location.search);
+      const taskId = ref(isDynamic ? (initialParams.get("task_id") || null) : null);
+      const taskContext = ref(null);
+      const hasUrlMinLikes = initialParams.has("min_likes");
+      const hasUrlTopPerVideo = initialParams.has("top_per_video");
+      const minLikes = ref(parseLikeParam(initialParams.get("min_likes")));
+      const topPerVideo = ref(parseLikeParam(initialParams.get("top_per_video")));
+      const minLikesDraft = ref(minLikes.value || "");
+      const topPerVideoDraft = ref(topPerVideo.value || "");
+
       const filters = reactive({ category: null, video_id: null });
       const comments = ref([]);
       const commentsTotal = ref(0);
@@ -161,6 +172,17 @@
         if (!meta) return "";
         return `数据构建：${formatDate(meta.build_at)}`;
       });
+      const commentScopeLabel = computed(() =>
+        dashboard.value?.meta?.include_replies === "1"
+          ? "公开可见的一级评论与楼中楼"
+          : "匿名可见的公开一级评论"
+      );
+      const likeFilterNote = computed(() => {
+        const parts = [];
+        if (minLikes.value) parts.push(`最低 ${minLikes.value} 赞`);
+        if (topPerVideo.value) parts.push(`每视频 Top ${topPerVideo.value}`);
+        return parts.length ? `高赞视图：${parts.join(" · ")}` : "";
+      });
       const visiblePages = computed(() => {
         const total = commentsPages.value;
         const current = commentsPage.value;
@@ -174,6 +196,21 @@
       function formatNumber(value) {
         const number = Number(value || 0);
         return new Intl.NumberFormat("zh-CN").format(number);
+      }
+
+      function parseLikeParam(value) {
+        if (value === null || value === undefined || value === "" || value === "0") return null;
+        const number = Number.parseInt(value, 10);
+        return Number.isFinite(number) && number > 0 ? number : null;
+      }
+
+      function parseDraftLike(value, min, max, label) {
+        if (value === "" || value === null || value === undefined) return null;
+        const number = Number(value);
+        if (!Number.isInteger(number)) throw new Error(`${label} 必须是整数`);
+        if (number === 0) return null;
+        if (number < min || number > max) throw new Error(`${label} 必须在 ${min}–${max} 之间`);
+        return number;
       }
 
       function formatScore(value) {
@@ -209,6 +246,7 @@
             llm_api: "在线模型生成",
             dsh_cached: "DSH 预生成",
             dsh_agent: "DSH 模型离线生成",
+            rule_fallback: "本地规则摘要",
           }[source] || "AI 缓存"
         );
       }
@@ -244,6 +282,11 @@
         const params = new URLSearchParams();
         if (filters.category) params.set("category", filters.category);
         if (filters.video_id) params.set("video_id", filters.video_id);
+        if (isDynamic && taskId.value) {
+          params.set("task_id", taskId.value);
+          params.set("min_likes", String(minLikes.value || 0));
+          params.set("top_per_video", String(topPerVideo.value || 0));
+        }
         return params;
       }
 
@@ -611,7 +654,13 @@
           const data = await requestJson("/api/insights/generate", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ category: filters.category, video_id: filters.video_id }),
+            body: JSON.stringify({
+              category: filters.category,
+              video_id: filters.video_id,
+              task_id: taskId.value,
+              min_likes: minLikes.value,
+              top_per_video: topPerVideo.value,
+            }),
           });
           insights.value = data;
           if (data.notice) showToast(data.notice, 4600);
@@ -631,8 +680,7 @@
             page_size: String(commentsPageSize),
             sort: commentSort.value,
           });
-          if (filters.category) params.set("category", filters.category);
-          if (filters.video_id) params.set("video_id", filters.video_id);
+          for (const [key, value] of filterQuery()) params.set(key, value);
           if (commentSentiment.value) params.set("sentiment", commentSentiment.value);
           if (commentQuery.value.trim()) params.set("q", commentQuery.value.trim());
           const data = await requestJson(`/api/comments?${params.toString()}`);
@@ -706,6 +754,46 @@
         await loadComments();
       }
 
+      function syncTaskUrl() {
+        if (!isDynamic) return;
+        const params = new URLSearchParams(window.location.search);
+        if (taskId.value) params.set("task_id", taskId.value);
+        else params.delete("task_id");
+        params.set("min_likes", String(minLikes.value || 0));
+        params.set("top_per_video", String(topPerVideo.value || 0));
+        const query = params.toString();
+        window.history.replaceState(null, "", window.location.pathname + (query ? "?" + query : "") + window.location.hash);
+      }
+
+      async function applyLikeFilters() {
+        let nextMin;
+        let nextTop;
+        try {
+          nextMin = parseDraftLike(minLikesDraft.value, 0, 10_000_000, "全局最低点赞");
+          nextTop = parseDraftLike(topPerVideoDraft.value, 1, 200, "每视频 Top N");
+        } catch (err) {
+          showToast(err.message, 3600);
+          return;
+        }
+        minLikes.value = nextMin;
+        topPerVideo.value = nextTop;
+        minLikesDraft.value = nextMin || "";
+        topPerVideoDraft.value = nextTop || "";
+        syncTaskUrl();
+        await reloadAll();
+        showToast(likeFilterNote.value || "已显示全部评论样本");
+      }
+
+      async function clearLikeFilters() {
+        minLikes.value = null;
+        topPerVideo.value = null;
+        minLikesDraft.value = "";
+        topPerVideoDraft.value = "";
+        syncTaskUrl();
+        await reloadAll();
+        showToast("已清除高赞筛选");
+      }
+
       function onCoverError(video) {
         video.cover = null;
       }
@@ -721,6 +809,25 @@
 
       onMounted(async () => {
         window.addEventListener("resize", resizeCharts);
+        if (taskId.value) {
+          try {
+            const data = await requestJson(`/api/tasks/${encodeURIComponent(taskId.value)}`);
+            taskContext.value = data.task;
+            const options = data.task.options || {};
+            if (!hasUrlMinLikes && options.min_likes !== null && options.min_likes !== undefined) {
+              minLikes.value = Number(options.min_likes) || null;
+            }
+            if (!hasUrlTopPerVideo && options.top_per_video !== null && options.top_per_video !== undefined) {
+              topPerVideo.value = Number(options.top_per_video) || null;
+            }
+            minLikesDraft.value = minLikes.value || "";
+            topPerVideoDraft.value = topPerVideo.value || "";
+            syncTaskUrl();
+          } catch (err) {
+            taskContext.value = null;
+            error.value = `无法读取采集任务：${err.message}`;
+          }
+        }
         await Promise.all([loadDashboard(), loadInsights(), loadComments()]);
       });
 
@@ -764,6 +871,14 @@
         commentSentiment,
         commentQuery,
         commentSort,
+        isDynamic,
+        taskContext,
+        minLikes,
+        topPerVideo,
+        minLikesDraft,
+        topPerVideoDraft,
+        commentScopeLabel,
+        likeFilterNote,
         moodEl,
         timelineEl,
         wordEl,
@@ -786,6 +901,8 @@
         setCommentSentiment,
         applySort,
         goPage,
+        applyLikeFilters,
+        clearLikeFilters,
         onCoverError,
       };
     },

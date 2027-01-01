@@ -1,7 +1,7 @@
 <!DOCTYPE html>
 <html lang="zh-CN">
 <head>
-  <base href="https://cdn.jsdelivr.net/gh/Blueberry-QwQ/douyin-comment-insight@6aaf349281c5ddcd66ac045b4b06501a123fed98/docs/">
+  <base href="https://cdn.jsdelivr.net/gh/Blueberry-QwQ/douyin-comment-insight@main/docs/">
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="description" content="抖音视频评论数据分析可视化系统：情绪、主题、地域与互动的评论洞察看板。">
@@ -36,6 +36,7 @@
       <a href="#timeline">情绪时间轴</a>
       <a href="#videos">视频矩阵</a>
       <a href="#comments">评论样本</a>
+      <a v-if="isDynamic" class="nav-chip nav-link-chip" href="/collect"><i></i>自定义采集</a>
       <a class="nav-chip" href="https://github.com/Blueberry-QwQ/douyin-comment-insight" target="_blank" rel="noopener">
         <i></i> GitHub 源码
       </a>
@@ -46,6 +47,16 @@
     <section class="hero">
       <div class="hero-grid">
         <div class="hero-copy">
+          <div class="task-context" v-if="taskContext">
+            <div>
+              <span class="eyebrow">CUSTOM TASK VIEW</span>
+              <b>{{ taskContext.title }}</b>
+            </div>
+            <div class="task-context-actions">
+              <a href="/collect">新建采集</a>
+              <a href="/">返回基线</a>
+            </div>
+          </div>
           <div class="hero-kicker">COMMENT INTELLIGENCE · COURSE PROJECT</div>
           <h1>把评论区，<br>读成一幅<span class="grad-text">情绪地图</span>。</h1>
           <p>从抖音公开视频的评论样本中，提取情绪、话题、地域与互动信号，用一块可筛选、可下钻、带 AI 解读的看板，看见评论区真正发生了什么。</p>
@@ -89,6 +100,25 @@
     </section>
 
     <template v-if="dashboard">
+      <section class="panel like-filter-bar" v-if="isDynamic && taskContext">
+        <div class="like-filter-copy">
+          <span class="eyebrow">HIGH-LIKE VIEW</span>
+          <b>高赞评论筛选</b>
+          <small>作用于当前评论样本与全部统计；留空或 0 表示不限制。</small>
+        </div>
+        <div class="like-filter-controls">
+          <label>
+            <span>全局最低点赞</span>
+            <input v-model="minLikesDraft" type="number" min="0" placeholder="不限制">
+          </label>
+          <label>
+            <span>每视频 Top N</span>
+            <input v-model="topPerVideoDraft" type="number" min="1" max="200" placeholder="不限制">
+          </label>
+          <button class="search-btn" @click="applyLikeFilters">应用</button>
+          <button class="link-btn" v-if="minLikes || topPerVideo" @click="clearLikeFilters">清除高赞筛选</button>
+        </div>
+      </section>
       <section class="kpi-grid" aria-label="核心指标">
         <div class="kpi-card" style="--kpi-color: var(--teal); --kpi-tint: rgba(61,226,178,.18);">
           <div class="kpi-top">
@@ -104,7 +134,7 @@
             <span class="kpi-icon"><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M4 6.5A2.5 2.5 0 016.5 4h11A2.5 2.5 0 0120 6.5v7a2.5 2.5 0 01-2.5 2.5H10l-5 4v-4.2A2.5 2.5 0 014 13.5v-7z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 9h8M8 12h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
           </div>
           <div class="kpi-value">{{ formatNumber(kpis.comments) }}<small>条</small></div>
-          <div class="kpi-sub">匿名可见的公开一级评论</div>
+          <div class="kpi-sub">{{ commentScopeLabel }}</div>
         </div>
         <div class="kpi-card" style="--kpi-color: var(--amber); --kpi-tint: rgba(255,182,72,.17);">
           <div class="kpi-top">
@@ -333,7 +363,7 @@
           <div>
             <div class="eyebrow">COMMENT STREAM</div>
             <h2>评论样本</h2>
-            <p class="comments-sub">共 {{ formatNumber(commentsTotal) }} 条 · 支持关键词、情绪与排序筛选</p>
+            <p class="comments-sub">共 {{ formatNumber(commentsTotal) }} 条 · 支持关键词、情绪与排序筛选<span class="like-note" v-if="likeFilterNote"> · {{ likeFilterNote }}</span></p>
           </div>
           <div class="sentiment-tabs" aria-label="按情绪筛选评论">
             <button class="sentiment-tab" :class="{ active: commentSentiment === '' }" @click="setCommentSentiment('')">全部</button>
@@ -375,7 +405,7 @@
               <tr v-for="item in comments" :key="item.cid">
                 <td>
                   <div class="comment-text" :title="displayText(item.text_raw)">{{ item.text_raw ? displayText(item.text_raw) : "（空评论文本）" }}</div>
-                  <div class="comment-meta">{{ item.ip_label || "未知属地" }} · {{ item.is_meaningful ? "有效文本" : "表情/短评" }}</div>
+                  <div class="comment-meta"><span class="reply-chip" v-if="item.is_reply">回复</span>{{ item.ip_label || "未知属地" }} · {{ item.is_meaningful ? "有效文本" : "表情/短评" }}</div>
                 </td>
                 <td>
                   <div class="video-cell">

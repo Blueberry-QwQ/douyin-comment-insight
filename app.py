@@ -26,12 +26,20 @@ from douyin_insight.ai import (
     resolve_scope,
     scope_from_filters,
 )
-from douyin_insight.config import DB_PATH, STATIC_DIR
+from douyin_insight.config import DB_PATH, STATIC_DIR, TASK_DIR
 from douyin_insight.database import connect
+from douyin_insight.task_ai import generate_task_insight, task_ai_scope
+from douyin_insight.tasks import (
+    TaskManager,
+    TaskNotFound,
+    TaskStateError,
+    TaskValidationError,
+)
 from douyin_insight.text_clean import is_meaningful
 from douyin_insight.topics import tfidf_keywords
 
 FILTER_KEYS = ("category", "video_id", "sentiment", "start", "end")
+LIKE_FILTER_KEYS = ("min_likes", "top_per_video")
 SENTIMENT_LABELS = {"positive": "正向", "neutral": "中性", "negative": "负向"}
 _DASHBOARD_CACHE: "OrderedDict[tuple, dict[str, Any]]" = OrderedDict()
 _DASHBOARD_CACHE_LOCK = threading.Lock()
@@ -52,6 +60,33 @@ def _like_pattern(value: str) -> str:
     return f"%{escaped}%"
 
 
+def _comment_scope_clauses(
+    *,
+    min_likes: int | None = None,
+    top_per_video: int | None = None,
+    alias: str = "c",
+) -> tuple[list[str], list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if min_likes is not None:
+        clauses.append(f"{alias}.like_count >= ?")
+        params.append(int(min_likes))
+    if top_per_video:
+        clauses.append(
+            f"""{alias}.cid IN (
+                SELECT cid FROM (
+                    SELECT cid, ROW_NUMBER() OVER (
+                        PARTITION BY video_id
+                        ORDER BY like_count DESC, created_at DESC, cid DESC
+                    ) AS rn
+                    FROM comments
+                ) WHERE rn <= ?
+            )"""
+        )
+        params.append(int(top_per_video))
+    return clauses, params
+
+
 def _where(
     *,
     category: str | None = None,
@@ -60,6 +95,8 @@ def _where(
     start: str | None = None,
     end: str | None = None,
     q: str | None = None,
+    min_likes: int | None = None,
+    top_per_video: int | None = None,
 ) -> tuple[str, list[Any]]:
     clauses = ["1 = 1"]
     params: list[Any] = []
@@ -82,6 +119,11 @@ def _where(
         clauses.append("(c.text_raw LIKE ? ESCAPE '\\' OR c.text_clean LIKE ? ESCAPE '\\')")
         pattern = _like_pattern(q)
         params.extend([pattern, pattern])
+    extra, extra_params = _comment_scope_clauses(
+        min_likes=min_likes, top_per_video=top_per_video
+    )
+    clauses.extend(extra)
+    params.extend(extra_params)
     return " AND ".join(clauses), params
 
 
@@ -89,9 +131,18 @@ def _pct(part: int, total: int) -> float:
     return round(part / total * 100, 1) if total else 0.0
 
 
-def _video_rows(connection: sqlite3.Connection) -> list[dict[str, Any]]:
+def _video_rows(
+    connection: sqlite3.Connection,
+    *,
+    min_likes: int | None = None,
+    top_per_video: int | None = None,
+) -> list[dict[str, Any]]:
+    extra_clauses, extra_params = _comment_scope_clauses(
+        min_likes=min_likes, top_per_video=top_per_video, alias="c"
+    )
+    join_extra = (" AND " + " AND ".join(extra_clauses)) if extra_clauses else ""
     rows = connection.execute(
-        """
+        f"""
         SELECT
             v.video_id, v.url, v.title, v.author, v.author_follower_count,
             v.publish_time, v.duration_ms, v.hashtags_json, v.category,
@@ -105,15 +156,22 @@ def _video_rows(connection: sqlite3.Connection) -> list[dict[str, Any]]:
             COALESCE(AVG(c.sentiment_score), 0.5) AS avg_sentiment
         FROM videos v
         LEFT JOIN comments c ON c.video_id = v.video_id
+            {join_extra}
         GROUP BY v.video_id
         ORDER BY sample_count DESC, v.like_count DESC, v.video_id
-        """
+        """,
+        extra_params,
     ).fetchall()
     videos: list[dict[str, Any]] = []
     for row in rows:
         item = dict(row)
         item["hashtags"] = json.loads(item.pop("hashtags_json") or "[]")
-        item["cover"] = f"/static/{item['cover_file']}" if item.get("cover_file") else None
+        if item.get("cover_file"):
+            item["cover"] = f"/static/{item['cover_file']}"
+        elif item.get("cover_url"):
+            item["cover"] = item["cover_url"]
+        else:
+            item["cover"] = None
         sample_count = int(item.get("sample_count") or 0)
         positive = int(item.get("positive_count") or 0)
         negative = int(item.get("negative_count") or 0)
@@ -145,6 +203,8 @@ def dashboard_payload(connection: sqlite3.Connection, args: dict[str, str | None
         sentiment=args.get("sentiment"),
         start=args.get("start"),
         end=args.get("end"),
+        min_likes=args.get("min_likes"),
+        top_per_video=args.get("top_per_video"),
     )
     base_join = "FROM comments c JOIN videos v ON c.video_id = v.video_id WHERE " + where
     kpi = connection.execute(
@@ -267,7 +327,11 @@ def dashboard_payload(connection: sqlite3.Connection, args: dict[str, str | None
         for word, weight in tfidf_keywords(keyword_texts, top_k=64)
     ]
     # 类别下拉与视频矩阵不受 category/video 过滤影响，方便切换视图。
-    all_videos = _video_rows(connection)
+    all_videos = _video_rows(
+        connection,
+        min_likes=args.get("min_likes"),
+        top_per_video=args.get("top_per_video"),
+    )
     all_categories = sorted(
         {v["category"] for v in all_videos if v.get("category")},
         key=lambda c: (-sum(1 for v in all_videos if v["category"] == c), c),
@@ -275,11 +339,14 @@ def dashboard_payload(connection: sqlite3.Connection, args: dict[str, str | None
     return {
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "scope": {
+            "task_id": args.get("task_id"),
             "category": args.get("category"),
             "video_id": args.get("video_id"),
             "sentiment": args.get("sentiment"),
             "start": args.get("start"),
             "end": args.get("end"),
+            "min_likes": args.get("min_likes"),
+            "top_per_video": args.get("top_per_video"),
         },
         "kpis": kpis,
         "sentiment": sentiment,
@@ -295,11 +362,17 @@ def dashboard_payload(connection: sqlite3.Connection, args: dict[str, str | None
     }
 
 
-def create_app(db_path: str | Path = DB_PATH) -> Flask:
+def create_app(db_path: str | Path = DB_PATH, task_dir: str | Path | None = None) -> Flask:
     app = Flask(__name__, static_folder=str(STATIC_DIR), static_url_path="/static")
     app.config["DB_PATH"] = str(db_path)
+    app.config["TASK_DIR"] = str(task_dir or TASK_DIR)
     app.config["JSON_AS_ASCII"] = False
     app.json.ensure_ascii = False
+    task_manager = TaskManager(
+        baseline_db_path=Path(app.config["DB_PATH"]),
+        task_dir=Path(app.config["TASK_DIR"]),
+    )
+    app.extensions["task_manager"] = task_manager
 
     def db_path_for_request() -> str:
         return app.config["DB_PATH"]
@@ -311,13 +384,65 @@ def create_app(db_path: str | Path = DB_PATH) -> Flask:
         if not Path(db_path_for_request()).exists():
             abort(503, description="数据库尚未构建，请先运行 scripts/build_database.py")
 
+    def task_id_from(source) -> str | None:
+        raw = source.get("task_id") if source is not None else None
+        if raw is None:
+            return None
+        value = str(raw).strip()
+        return value or None
+
+    def like_filters(source, task_id: str | None) -> tuple[int | None, int | None]:
+        default_min, default_top = None, None
+        if task_id:
+            options = task_manager.task_options(task_id)
+            default_min = options.get("min_likes")
+            default_top = options.get("top_per_video")
+
+        def parse(name: str, default: int | None, maximum: int) -> int | None:
+            if name not in source:
+                return default
+            raw = source.get(name)
+            if raw is None:
+                return None
+            if isinstance(raw, str):
+                value = raw.strip()
+                if not value or value.lower() in {"all", "none", "不限"}:
+                    return None
+                raw = value
+            try:
+                number = int(raw)
+            except (TypeError, ValueError) as exc:
+                raise TaskValidationError(f"{name} 必须是整数") from exc
+            if number == 0:
+                return None
+            if number < 0 or number > maximum:
+                raise TaskValidationError(f"{name} 必须在 0–{maximum} 之间")
+            return number
+
+        return parse("min_likes", default_min, 10_000_000), parse("top_per_video", default_top, 200)
+
+    # ------------------------------------------------------------------ pages
     @app.get("/")
+    @app.get("/index.html")
     def index():
         return send_from_directory(app.static_folder, "index.html")
 
+    @app.get("/collect")
+    @app.get("/collect/")
+    def collect_page():
+        return send_from_directory(str(Path(app.static_folder) / "collect"), "index.html")
+
     @app.get("/api/health")
     def health():
-        return jsonify({"ok": True, "db": db_path_for_request(), "exists": Path(db_path_for_request()).exists()})
+        return jsonify(
+            {
+                "ok": True,
+                "db": db_path_for_request(),
+                "exists": Path(db_path_for_request()).exists(),
+                "mode": "local",
+                "custom_tasks": True,
+            }
+        )
 
     @app.get("/api/meta")
     def meta_api():
@@ -331,16 +456,62 @@ def create_app(db_path: str | Path = DB_PATH) -> Flask:
         with with_db() as conn:
             return jsonify({"videos": _video_rows(conn), "meta": _meta(conn)})
 
+    # ------------------------------------------------------------------ tasks
+    @app.get("/api/tasks")
+    def tasks_api():
+        limit = request.args.get("limit", "20")
+        try:
+            limit_int = int(limit)
+        except ValueError:
+            limit_int = 20
+        return jsonify({"tasks": task_manager.list_tasks(limit_int)})
+
+    @app.post("/api/tasks")
+    def tasks_create_api():
+        payload = request.get_json(silent=True)
+        if payload is None:
+            raise TaskValidationError("请求体必须是 JSON")
+        task = task_manager.create_task(payload)
+        return jsonify({"task": task}), 201
+
+    @app.get("/api/tasks/<task_id>")
+    def task_detail_api(task_id: str):
+        return jsonify({"task": task_manager.get_task(task_id)})
+
+    @app.post("/api/tasks/<task_id>/start")
+    def task_start_api(task_id: str):
+        payload = request.get_json(silent=True) or {}
+        task = task_manager.start_selected(task_id, payload.get("video_ids"))
+        return jsonify({"task": task})
+
+    @app.post("/api/tasks/<task_id>/cancel")
+    def task_cancel_api(task_id: str):
+        return jsonify({"task": task_manager.cancel_task(task_id)})
+
+    # ------------------------------------------------------------------ data
     @app.get("/api/dashboard")
     def dashboard_api():
-        require_db()
+        task_id = task_id_from(request.args)
+        if task_id:
+            db_file = str(task_manager.completed_db_path(task_id))
+        else:
+            require_db()
+            db_file = db_path_for_request()
         args = {key: _clean_filter(request.args.get(key)) for key in FILTER_KEYS}
-        db_file = db_path_for_request()
+        min_likes, top_per_video = like_filters(request.args, task_id)
+        args["min_likes"] = min_likes
+        args["top_per_video"] = top_per_video
+        args["task_id"] = task_id
         try:
             version = os.stat(db_file).st_mtime_ns
         except OSError:
             version = 0
-        cache_key = (db_file, version, tuple((key, args.get(key)) for key in FILTER_KEYS))
+        cache_key = (
+            db_file,
+            version,
+            task_id,
+            tuple((key, args.get(key)) for key in FILTER_KEYS + LIKE_FILTER_KEYS),
+        )
         with _DASHBOARD_CACHE_LOCK:
             cached = _DASHBOARD_CACHE.get(cache_key)
             if cached is not None:
@@ -348,7 +519,7 @@ def create_app(db_path: str | Path = DB_PATH) -> Flask:
                 response = jsonify(cached)
                 response.headers["X-Cache"] = "HIT"
                 return response
-        with with_db() as conn:
+        with closing(connect(db_file)) as conn:
             payload = dashboard_payload(conn, args)
         with _DASHBOARD_CACHE_LOCK:
             _DASHBOARD_CACHE[cache_key] = payload
@@ -361,8 +532,17 @@ def create_app(db_path: str | Path = DB_PATH) -> Flask:
 
     @app.get("/api/comments")
     def comments_api():
-        require_db()
+        task_id = task_id_from(request.args)
+        if task_id:
+            db_file = str(task_manager.completed_db_path(task_id))
+        else:
+            require_db()
+            db_file = db_path_for_request()
         args = {key: _clean_filter(request.args.get(key)) for key in FILTER_KEYS}
+        min_likes, top_per_video = like_filters(request.args, task_id)
+        args["min_likes"] = min_likes
+        args["top_per_video"] = top_per_video
+        args["task_id"] = task_id
         q = (request.args.get("q") or "").strip()
         sort = request.args.get("sort", "latest")
         try:
@@ -377,6 +557,8 @@ def create_app(db_path: str | Path = DB_PATH) -> Flask:
             start=args.get("start"),
             end=args.get("end"),
             q=q,
+            min_likes=min_likes,
+            top_per_video=top_per_video,
         )
         order_by = {
             "latest": "c.created_at DESC, c.like_count DESC",
@@ -384,14 +566,17 @@ def create_app(db_path: str | Path = DB_PATH) -> Flask:
             "oldest": "c.created_at ASC, c.like_count DESC",
         }.get(sort, "c.created_at DESC, c.like_count DESC")
         base = "FROM comments c JOIN videos v ON c.video_id = v.video_id WHERE " + where
-        with with_db() as conn:
+        with closing(connect(db_file)) as conn:
+            columns = {row["name"] for row in conn.execute("PRAGMA table_info(comments)")}
+            reply_select = "c.is_reply" if "is_reply" in columns else "0 AS is_reply"
+            parent_select = "c.parent_cid" if "parent_cid" in columns else "NULL AS parent_cid"
             total = conn.execute(f"SELECT COUNT(*) AS n {base}", params).fetchone()["n"]
             rows = conn.execute(
                 f"""
                 SELECT c.cid, c.video_id, v.title AS video_title, v.author, v.category,
                        c.text_raw, c.text_clean, c.is_meaningful, c.like_count, c.reply_count,
                        c.ip_label, c.created_at, c.date, c.sentiment, c.sentiment_score,
-                       c.hour, c.weekday
+                       c.hour, c.weekday, {reply_select}, {parent_select}
                 {base}
                 ORDER BY {order_by}
                 LIMIT ? OFFSET ?
@@ -410,9 +595,30 @@ def create_app(db_path: str | Path = DB_PATH) -> Flask:
             }
         )
 
+    # ------------------------------------------------------------------ insights
     @app.get("/api/insights")
     def insights_api():
         require_db()
+        task_id = task_id_from(request.args)
+        if task_id:
+            completed_path = task_manager.completed_db_path(task_id)
+            task = task_manager.get_task(task_id, include_candidates=False)
+            min_likes, top_per_video = like_filters(request.args, task_id)
+            scope = task_ai_scope(min_likes, top_per_video)
+            with closing(connect(completed_path)) as conn:
+                insight = load_insight(conn, scope)
+                if insight is None:
+                    insight = generate_task_insight(
+                        conn,
+                        label=task["title"],
+                        min_likes=min_likes,
+                        top_per_video=top_per_video,
+                        allow_online=False,
+                    )
+                notice = (insight.get("payload") or {}).get("notice")
+                if notice:
+                    insight["notice"] = notice
+                return jsonify(insight)
         category = _clean_filter(request.args.get("category"))
         video_id = _clean_filter(request.args.get("video_id"))
         with with_db() as conn:
@@ -426,6 +632,24 @@ def create_app(db_path: str | Path = DB_PATH) -> Flask:
     def insights_generate_api():
         require_db()
         body = request.get_json(silent=True) or {}
+        task_id = task_id_from(body)
+        if task_id:
+            completed_path = task_manager.completed_db_path(task_id)
+            task = task_manager.get_task(task_id, include_candidates=False)
+            min_likes, top_per_video = like_filters(body, task_id)
+            with closing(connect(completed_path)) as conn:
+                insight = generate_task_insight(
+                    conn,
+                    label=task["title"],
+                    min_likes=min_likes,
+                    top_per_video=top_per_video,
+                    allow_online=True,
+                    force_online=True,
+                )
+            notice = (insight.get("payload") or {}).get("notice")
+            if notice:
+                insight["notice"] = notice
+            return jsonify(insight)
         category = _clean_filter(body.get("category"))
         video_id = _clean_filter(body.get("video_id"))
         scope = scope_from_filters(category=category, video_id=video_id)
@@ -443,6 +667,19 @@ def create_app(db_path: str | Path = DB_PATH) -> Flask:
                     fallback["notice"] = f"{exc}；返回已缓存的预生成洞察。"
                     return jsonify(fallback)
                 return jsonify({"error": str(exc)}), 503
+
+    # ------------------------------------------------------------------ errors
+    @app.errorhandler(TaskNotFound)
+    def task_not_found(err):
+        return jsonify({"error": f"任务不存在：{err}"}), 404
+
+    @app.errorhandler(TaskStateError)
+    def task_state_error(err):
+        return jsonify({"error": str(err)}), 409
+
+    @app.errorhandler(TaskValidationError)
+    def task_validation_error(err):
+        return jsonify({"error": str(err)}), 400
 
     @app.errorhandler(404)
     def not_found(err):

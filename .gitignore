@@ -35,3 +35,6 @@ docs/screenshots/
 
 # Local runtime caches
 jieba.cache
+
+# Per-task crawl data and task index (runtime, never committed)
+data/tasks/

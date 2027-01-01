@@ -455,7 +455,7 @@ def main() -> int:
         browser = pw.chromium.launch(
             channel="msedge",
             headless=not args.headed,
-            args=["--no-first-run", "--disable-gpu", "--disable-blink-features=AutomationControlled"],
+            args=["--no-first-run", "--disable-gpu"],
         )
         try:
             for index, vid in enumerate(pending, start=1):
