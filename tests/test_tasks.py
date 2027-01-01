@@ -136,7 +136,7 @@ def test_parse_video_and_author_inputs():
     assert ids == ["7561330012658928954", "7693070488935338414", "7606847849178959119"]
     with pytest.raises(ValueError):
         collector.parse_video_ids("not a video")
-    sec_uid = "MS4wLjABAAAAWpRb1wakhYzxrqQKTXsnEUXJwE-FiIj4I5teiBCUbeA"
+    sec_uid = "MS4wLjABAAAAdemoAuthorOnlyForTests"
     assert collector.parse_author_sec_uid(f"https://www.douyin.com/user/{sec_uid}") == sec_uid
 
 
@@ -258,7 +258,7 @@ def test_candidate_flow_author_and_domain_metadata(task_app):
     client = app.test_client()
     response = client.post(
         "/api/tasks",
-        json={"mode": "author", "input": "https://www.douyin.com/user/MS4wLjABAAAAWpRb1wakhYzxrqQKTXsnEUXJwE-FiIj4I5teiBCUbeA"},
+        json={"mode": "author", "input": "https://www.douyin.com/user/MS4wLjABAAAAdemoAuthorOnlyForTests"},
     )
     assert response.status_code == 201
     task_id = response.get_json()["task"]["task_id"]
