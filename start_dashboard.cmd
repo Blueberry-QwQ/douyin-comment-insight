@@ -5,7 +5,9 @@ if not exist ".venv\Scripts\python.exe" (
   pause
   exit /b 1
 )
+if not exist "data\tasks\tmp" mkdir "data\tasks\tmp"
+set "TEMP=%~dp0data\tasks\tmp"
+set "TMP=%~dp0data\tasks\tmp"
 echo Starting DOU PULSE dashboard at http://127.0.0.1:5000 ...
 .venv\Scripts\python.exe app.py
 pause
-
