@@ -3,10 +3,7 @@
 .nav-link-chip { color: var(--cyan); border-color: rgba(37, 244, 238, 0.28); }
 
 .collect-hero {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 430px;
-  gap: 32px;
-  align-items: center;
+  display: block;
   padding: 42px 0 38px;
 }
 .collect-hero h1 {
@@ -16,11 +13,7 @@
   line-height: 1.04;
   letter-spacing: -0.05em;
 }
-.collect-hero p { max-width: 720px; margin: 0; color: #a4b0c5; font-size: 16px; line-height: 1.8; }
-.safety-card { padding: 24px 26px; }
-.safety-card h3 { margin: 8px 0 12px; font-size: 20px; }
-.safety-card ul { margin: 0; padding-left: 18px; color: #aab6c9; font-size: 13px; line-height: 1.9; }
-.safety-card li::marker { color: var(--cyan); }
+.collect-hero p { max-width: 980px; margin: 0; color: #a4b0c5; font-size: 16px; line-height: 1.8; }
 
 .auth-panel {
   display: grid;
@@ -236,7 +229,6 @@ input::placeholder, textarea::placeholder { color: #5d6b80; }
 .empty-history { padding: 22px 0 8px; color: #7d8ca2; font-size: 12.5px; }
 
 @media (max-width: 1050px) {
-  .collect-hero { grid-template-columns: 1fr; gap: 20px; }
   .auth-panel { grid-template-columns: 1fr; gap: 18px; }
   .auth-body { padding-left: 0; padding-top: 18px; border-left: 0; border-top: 1px solid var(--line); }
   .collect-grid { grid-template-columns: 1fr; }
